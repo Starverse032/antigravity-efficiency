@@ -1,35 +1,22 @@
-# Installation and migration
+# 宿主集成与迁移
 
-## Install in an agent host
+## 安装、启用与卸载
 
-Place the skill folder in the location read by your host. For Antigravity, use the host's user or workspace skill directory. When invoking from a shell, call `scripts/codex_run.py` directly with an available Python 3.10+ interpreter. Run `python scripts/doctor.py` from the skill directory to check CLI discovery.
+在插件根目录运行 `agy plugin validate --strict .`，随后运行 `agy plugin install .`。也可放在目标工作区的 `.agents/plugins/codex-subagent/`，仅作用于该工作区。Antigravity App 在 Customizations → Installed 管理启用、禁用和卸载。终端对应 `agy plugin enable codex-subagent`、`agy plugin disable codex-subagent` 和 `agy plugin uninstall codex-subagent`。首次安装后可用 `agy plugin list --json` 核对版本和组件。
 
-Every host follows the same command workflow. To share the queue, use the same accessible local state directory across hosts. If a host cannot access the default state directory, select a shared path allowed by that host and pass it as `--state-dir DIR` or set `CODEX_SUBAGENT_STATE_DIR`.
+通过 GitHub 安装时，如果发布仓库根目录本身就是 v4 插件目录，可将 GitHub 仓库 URL 传给 `agy plugin install`。如果根目录外还有一层项目目录，先下载或克隆发布版本，进入含 `plugin.json` 的目录后按本地方式安装。操作方式见 [官方插件指南](https://antigravity.google/docs/plugins?tab=cli)。
 
-An optional main-agent instruction template is provided at [assets/AGENTS.md](../assets/AGENTS.md). Keep it in `assets/` (rather than the skill root) so Codex subagents do not auto-load main-agent role instructions; copy or merge it only into your host's main-agent configuration.
+其他宿主可保留完整源码目录，调用 `scripts/codex_run.py`，并让宿主指向 `skills/codex-subagent/SKILL.md`。复制嵌套 Skill 时还需要保留或明确指出 runner 所在路径。主 Agent 规则位于 `rules/AGENTS.md`；Antigravity 插件启用后自动加载。
 
-## Optional dependencies
+## 从 v2 或 v3 升级
 
-Default CLI tasks run without third-party Python packages. To install optional features from this skill folder, choose the flags you need:
+1. 暂停旧版提交，等后台任务结束，备份旧安装和需要保留的配置。v4 复用 v3 调度库。直接从 v2 升级时，首次接单迁移旧库前会创建一致性备份；活跃 v2 ticket 会阻止迁移。
+2. 用目标 v4 目录校验并安装，检查新版本在 Installed 中启用。确认 MCP 初始化后，移除旧独立 Skill 和已废弃协调员的宿主配置入口，避免同名组件重复出现。
+3. 让不同宿主使用可访问的同一个共享状态目录。插件读 `codex.stateDir`，留空时继承 `CODEX_SUBAGENT_STATE_DIR` 或用户默认目录。旧运行记录可用 CLI 按绝对目录查询。
+4. 用 `list-threads --workdir DIR` 查找旧线程。显式传 `--resume UUID --lane NAME` 可为旧会话重新建立 lane。恢复旧版前先停止 v4 worker，再按需要恢复备份和旧入口。
 
-```text
-python scripts/setup_runtime.py --sdk --schema --image
-```
+## 可选依赖与 Desktop
 
-`--sdk` prepares the optional SDK backend, `--schema` installs the custom-schema validator, and `--image` installs prerequisites for strict image verification. Run the task with the Python interpreter printed by setup, or use an existing Python environment with those dependencies. On Windows the private interpreter is `.venv/Scripts/python.exe`. On Unix it is `.venv/bin/python`.
+`python scripts/setup_runtime.py --sdk --schema --image` 可按需安装可选依赖。使用安装输出的 Python 运行相应模式。MCP 由客户端的 `python` 启动，因此选用 SDK 时应让该 Python 能导入 SDK。CLI 默认动态发现本地运行时，`python scripts/setup_runtime.py --local-cli` 可恢复自动发现。
 
-The default runtime discovers a native Codex CLI, including installed Windows Store builds. Use `python scripts/setup_runtime.py --local-cli` to record automatic discovery or add an executable path to record a fixed selection. Codex manages its own authentication.
-
-## Upgrade from v2
-
-1. Stop v2 submissions from every host using the same state directory. Wait for existing workers to finish and keep a copy of the v2 skill for rollback.
-2. Run v3 against the same state directory. The queue migration takes a SQLite backup before upgrading an existing database. The migration preserves existing project and thread records. Use `list-threads --workdir DIR` to find a legacy thread, then pass `--resume UUID --lane NAME` to establish an explicit v3 lane association. Legacy conversation lanes can share a workdir, so they are preserved without automatic reassignment.
-3. Update callers to parse JSON stdout and use the receipt's `run_dir`. New records default to `<state-dir>/runs/`. Pass the exact directory to inspect earlier `workdir/.codex-runs/` records.
-4. Remove any mandatory coordinator step from host workflows. The v3 skill does not install or update the Antigravity coordinator. If `doctor.py` detects a previously installed definition, review its host references before retiring it.
-5. Run the doctor and inspect the new records before rolling out to other hosts. Keep both versions idle while restoring the old state. Restore the backed-up SQLite database only after all v3 workers have stopped.
-
-## Projects and Desktop threads
-
-Direct CLI runs use the explicitly supplied workdir. Desktop may associate a saved thread with a project by its workspace. Verify in the Desktop interface before asserting sidebar placement. Use `list-threads` to discover threads known to this runner and `--resume UUID` to select one. A reported Desktop write conflict can require ending the writer in Desktop before resuming.
-
-Existing v2 project mappings remain available for compatibility. The old `--host`, `--conversation` and `--project-title` grouping is an advanced SDK mode whose project support depends on the local Codex runtime. Use direct dispatch for new workflows.
+Desktop 可能按工作目录归组保存的线程，侧栏位置需在实际界面核对。共享队列无法预先确认 Desktop 锁，发生 `thread_busy` 后应释放 Desktop 写入占用，再续接原 UUID。旧会话项目参数仍可作为可选 SDK 兼容模式使用。

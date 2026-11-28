@@ -1,0 +1,35 @@
+{
+  "codex-subagent": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|call_mcp_tool|.*codex-subagent.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./scripts/plugin_hooks.py PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|call_mcp_tool|.*codex-subagent.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./scripts/plugin_hooks.py PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python ./scripts/plugin_hooks.py Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

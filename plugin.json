@@ -1,0 +1,19 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "codex-subagent",
+  "displayName": "Codex Subagent",
+  "version": "4.0.0",
+  "description": "面向 Google Antigravity 桌面客户端的多 Agent 协作与执行增强插件：提供标准库 Codex MCP 服务、确定性审批辅助、轻量任务持续执行控制与主 Agent 协作规则。",
+  "author": {
+    "name": "Starverse032",
+    "url": "https://github.com/Starverse032"
+  },
+  "homepage": "https://github.com/Starverse032/codex-subagent-skill",
+  "repository": "https://github.com/Starverse032/codex-subagent-skill.git",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "检查当前项目结构并用 Codex 协同完成复杂模块改造",
+    "运行 codex_doctor 诊断插件与本地 Codex CLI 状态",
+    "为当前复杂任务启用轻量持续执行并委派 Codex 并行处理子任务"
+  ]
+}

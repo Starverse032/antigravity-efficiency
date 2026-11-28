@@ -1,78 +1,35 @@
-# codex-subagent v3.0.0
+# Codex Subagent v4.0.0
 
-通用的本地 Codex 子任务调用 Skill，支持 **Antigravity、Claude Code、Codex、WorkBuddy、Cursor、Gemini CLI 以及纯命令行环境**。当你需要显式将任务交给本地 Codex 执行时调用本 Skill。
+Codex Subagent 是 Antigravity 原生插件。安装后可在对话中直接委派本地 Codex、检查状态和验收结果，无需经 Shell 传递任务。插件把 Skill、MCP 服务、生命周期 Hooks 和主 Agent 规则打包在一起。对其他宿主，标准库 Python runner 仍可直接使用。
 
-Runner 默认使用原生 `codex exec --json` CLI 后端，核心完全基于 Python 标准库运行（零强制第三方依赖），支持通过文件或标准输入传入 UTF-8 任务简报，Codex 以自然纯文本回复，并在结束时输出包含客观文件变更与验收结果的结构化 JSON 回执。
+## 安装与使用
 
-## v3.0.0 核心特性
+需要可从客户端运行的 Python 3.10+、已认证的 Codex CLI，以及插件可写的共享状态目录。常规任务无需安装 Python 第三方包。
 
-- **CLI 优先 + 标准库零依赖内核**：默认走 `codex exec --json`，直接使用系统 Python 3.10+ 运行。`openai-codex` SDK、`jsonschema` 与 `Pillow` 均改为可选依赖，仅在显式使用 `--backend sdk`、`--schema` 或 `--gen-image` 时按需加载。
-- **纯文本回复 + 结构化回执**：Codex 直接回复自然语言，不再注入强制 JSON 模板或 `artifacts` 误判校验，保持 Codex Desktop 会话可读；同时 runner 在 stdout 输出结构化回执（含 `changed_files`、`diff_stat` 与 `--task-spec` 独立检查结果）。
-- **默认继承本机 Codex 配置**：移除硬编码默认模型，默认继承 `~/.codex/config.toml` 中的模型与思考强度（effort），仅在显式传 `--model` / `--effort` 时覆盖，并按 effort 自动联动默认超时。
-- **动态 CLI 发现与启动前预检**：自动识别最新安装的 Windows Store `OpenAI.Codex` 可执行文件（不再写死版本号），并在创建运行目录前同步检查 CLI、状态目录与 SQLite 可写性。
-- **集中日志目录、幂等重试与写锁保护**：新运行默认存放于 `<state-dir>/runs/`（默认 `~/.codex-subagent/runs/`），支持 `--task-id` 幂等去重、Desktop 写锁短退避重试（仍冲突则返回 `thread_busy`），以及跨宿主 10 槽位共享并发队列。
-- **精简命令行与文档**：新增 `wait`、`list-threads`、`prune --dry-run`、`--add-dir`、`--state-dir` 与 `--task-file -`（UTF-8 stdin）；退役旧版 Antigravity 专属协调员，主入口精简为一页通用速查 [SKILL.md](SKILL.md)。
+1. 在插件根目录运行 `python scripts/validate_plugin.py --strict .` 和 `python scripts/doctor.py`。
+2. 用 `agy plugin install .` 安装本地目录，也可按工作区从 `.agents/plugins/` 加载。GitHub 方式以及升级步骤见 [宿主集成与迁移](references/host-integration.md)。
+3. 在 Antigravity App 的 Customizations → Installed 启用插件，再调用 `codex_doctor` 或输入 `/codex-subagent`。委派前明确工作区、修改范围和验收条件。同步任务用 `codex_run`，后台用 `codex_start`，随后用返回的 `run_dir` 调用 `codex_wait`。
+4. 在 Installed 的插件菜单禁用或卸载，CLI 对应 `agy plugin disable codex-subagent` 或 `agy plugin uninstall codex-subagent`。安装和卸载前可备份自定义配置及需要保留的记录。
 
-## 环境要求与安装
+原生插件面向支持 Plugins 的 Antigravity App、CLI 与 IDE。Claude Code、Codex、WorkBuddy、Cursor、Gemini CLI 等其他宿主可用 [独立 CLI](references/cli-reference.md)。默认后端为本地 CLI，模型和 effort 继承本机 Codex 配置。
 
-- **Python 3.10+**（核心功能仅依赖标准库）
-- **已安装并完成登录鉴权的本地 Codex CLI**（`codex login` 或 Codex Desktop 登录状态）
-- **可写的工作区与共享状态目录**（只读核查任务请使用 `--sandbox read-only`）
+## 配置与权限
 
-将 `codex-subagent` 文件夹复制到对应宿主的 Skills 目录即可使用（常规场景无需创建 `.venv`）：
+- `mcp_config.json` 启动本地 stdio Python 进程。Antigravity 将服务器命名为 `codex-subagent_codex`。任务文本和验收项以结构化参数传入。
+- `hooks.json` 注册工具调用前后及停止事件。PreToolUse 默认只为明确的查询提供精确权限提示。委派和 Shell 命令的辅助审批默认关闭，首次运行或请求出沙箱时可能需要 Antigravity 自己的授权。
+- `codex_task_state` 仅在主 Agent 明确登记任务后保存持续执行状态。延续受次数、时长、失败与阻塞条件约束，结束后用 `complete` 或 `clear`。
+- 查看 [生效配置、审批和 Hooks](references/permissions-and-hooks.md)。`codex_config` 只读。Codex Desktop 若占用同一写入线程，等 Desktop 释放后再用同一 UUID 接续。插件的共享队列只协调使用同一状态目录的 runner。
 
-- **Antigravity**：`~/.gemini/config/skills/codex-subagent`（或工作区 `<workspace>/.agents/skills/codex-subagent`）
-- **Claude Code**：`~/.claude/skills/codex-subagent`
-- **通用 / 项目级目录**：`<workspace>/.agents/skills/codex-subagent`
-
-在 Skill 目录下运行自检：
-
-```text
-python scripts/doctor.py
-```
-
-如需安装可选依赖（`--sdk`、`--schema`、`--image`）或查看 v2 升级步骤，请参考 [安装与迁移指南](references/host-integration.md)。
-
-此外，[assets/AGENTS.md](assets/AGENTS.md) 提供了一份可选的**主 Agent 专用指令模板**，可复制或合并到宿主的主 Agent 规则文件（如工作区 `AGENTS.md`、Antigravity `GEMINI.md` 或 Claude Code `CLAUDE.md`），切勿直接放在子 Agent 工作区让 Codex 自动加载。
-
-## 常用命令
-
-在 Skill 目录下执行（或直接传入 `scripts/codex_run.py` 的绝对路径）：
-
-```text
-python scripts/codex_run.py run --workdir DIR --task "检查当前工作区代码" --sandbox read-only
-python scripts/codex_run.py start --workdir DIR --task-file BRIEF.md --task-id ID
-python scripts/codex_run.py wait RUN_DIR --timeout 60
-python scripts/codex_run.py status RUN_DIR
-python scripts/codex_run.py cancel RUN_DIR
-python scripts/codex_run.py list-threads --workdir DIR
-python scripts/codex_run.py prune --dry-run
-```
-
-- 传入 `--task-file -` 可通过 stdin 管道直接传入多行 UTF-8 中文简报。
-- `run` 与 `wait` 会在 stdout 输出精简 JSON 回执（`status`、`exit_code`、`thread_id`、`run_id`、`run_dir`、`duration_s`、`final_message`、`changed_files`、`errors`），阶段进度输出到 stderr；`wait` 超时只结束等待，后台任务继续运行。
-- 续接已有会话使用 `--resume UUID`，或 `--workdir` 搭配显式 `--lane NAME`（两者均不传则开启新会话）。
-- 使用 `--add-dir DIR` 可显式授予额外目录访问权限；使用 `--task-spec FILE` 可在宿主权限下执行独立的 `checks` 与 `required_files` 验收。
-
-## 测试与开发
-
-在 Skill 目录下运行：
+## 开发验证
 
 ```text
 python -m unittest discover -s tests
+python scripts/validate_plugin.py --strict .
 python scripts/doctor.py
+agy plugin validate --strict .
 ```
 
-## 文档索引
-
-- [SKILL.md](SKILL.md) — 一页通用速查（供 Agent 快速加载）
-- [CLI 参数说明](references/cli-reference.md) — 子命令、参数、预设与退出码
-- [任务简报编写指南](references/delegation-brief.md) — 如何写清自包含的任务上下文
-- [任务规范与回执格式](references/events-schema.md) — `--task-spec`、`result.json` 与变更证据说明
-- [宿主集成与迁移](references/host-integration.md) — 多宿主部署、可选依赖与 v2 升级
-- [图像生成与校验](references/image-pipeline.md) — 可选生图流水线与校验规则
-- [故障排查](references/troubleshooting.md) — 常见报错与恢复方式
-- [主 Agent AGENTS.md 模板](assets/AGENTS.md) — 可选主 Agent 行为规范模板（仅限宿主主 Agent 使用）
+Python 校验器会启动一次真实的本地 MCP 握手。Antigravity loader、Desktop 权限弹窗、实际 Hooks 事件和 Codex 写锁仍应在目标版本中验收。依赖缺失时，SDK、图片和自定义 Schema 的专项测试跳过。参阅 [变更记录](CHANGELOG.md) 和 [Antigravity 插件构建文档](https://antigravity.google/docs/build-plugins)。
 
 ## Contributors
 

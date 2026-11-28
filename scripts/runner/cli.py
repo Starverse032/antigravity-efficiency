@@ -93,7 +93,7 @@ def project_args(args, workdir, previous=None):
         raise ValueError('cannot change a grouped continuation workspace')
     return previous
 
-def prepare(args):
+def prepare(args, *, inline_spec=None):
     previous={}
     if args.action=='resume':
         if not args.target:
@@ -113,8 +113,8 @@ def prepare(args):
     if args.ephemeral and args.resume:
         raise ValueError('--ephemeral and --resume are incompatible')
     spec={}
-    if args.task_spec:
-        spec=read_json(absolute(args.task_spec))
+    if args.task_spec or inline_spec is not None:
+        spec=inline_spec if inline_spec is not None else read_json(absolute(args.task_spec))
         if not isinstance(spec,dict) or not isinstance(spec.get('goal'),str):
             raise ValueError('task spec must be an object with a string goal')
         unknown=set(spec)-{'goal','constraints','references','checks','required_files'}
@@ -291,14 +291,15 @@ def start(req,prompt,schema):
 
 def fingerprint(req, prompt, schema):
     # The random run directory is substituted only in structured output instructions.
-    fields={k:v for k,v in req.items() if k not in {'run_id','run_dir','created_at','codex_path'}}
+    fields={k:v for k,v in req.items() if k not in
+            {'run_id','run_dir','created_at','codex_path','max_parallel_lanes'}}
     if req['structured_output']:
         prompt=prompt.replace(req['run_dir'],'<run-owned-directory>')
     encoded=json.dumps([fields,prompt,schema],sort_keys=True,ensure_ascii=False).encode('utf-8')
     return hashlib.sha256(encoded).hexdigest()
 
 
-def submit(req, prompt, schema):
+def submit(req, prompt, schema, *, reap_background=False):
     try:
         probe_codex(req['codex_path'],req['workdir'])
     except (ValueError,OSError,subprocess.SubprocessError) as exc:
@@ -315,7 +316,9 @@ def submit(req, prompt, schema):
             abandon_task(req)
             raise ValueError('run-dir already exists; choose a new directory (old runs are immutable)')
         try:
-            start(req,prompt,schema)
+            process=start(req,prompt,schema)
+            if reap_background:
+                threading.Thread(target=process.wait,daemon=True).start()
         except OSError:
             # A request file alone cannot prove a worker was never launched.
             if not (run/'result.json').exists():
@@ -568,26 +571,42 @@ def output(value):
     print(json.dumps(value,ensure_ascii=False))
 
 
-def wait_for_run(run, timeout=None):
+def wait_result(run, timeout=None, on_progress=None, stop_wait=None):
     deadline=time.monotonic()+timeout if timeout is not None else float('inf')
     previous=None
     while True:
         result=read_result(run)
         if result['status'] in TERMINAL:
-            output(receipt(result))
-            return result['exit_code']
+            return receipt(result)
         progress=result.get('progress') or {}
         phase=(result['status'],progress.get('phase'))
         if phase!=previous:
             label=' · '.join(part for part in phase if part)
             if progress.get('completed_tool_count') is not None:
                 label+=f' ({progress["completed_tool_count"]} tools completed)'
-            print(label,file=sys.stderr)
+            if on_progress:
+                on_progress(label)
             previous=phase
+        if stop_wait is not None and stop_wait.is_set():
+            return {**receipt(result),'wait_disconnected':True}
         if time.monotonic()>=deadline:
-            output({**receipt(result),'wait_timed_out':True,'progress':progress})
-            return 5
+            return {**receipt(result),'wait_timed_out':True,'progress':progress}
         time.sleep(.1)
+
+
+def wait_for_run(run, timeout=None):
+    result=wait_result(run,timeout,lambda label: print(label,file=sys.stderr))
+    output(result)
+    return 5 if result.get('wait_timed_out') else result['exit_code']
+
+
+def cancel_run(run):
+    result=read_result(run)
+    if result['status'] in TERMINAL:
+        return receipt(result)
+    plain_directory(run)
+    write_json(run/'cancel.request',{'run_id':result['run_id']})
+    return {'status':'cancel_requested','run_dir':str(run),'run_id':result['run_id']}
 
 def main(argv=None):
     for stream in (sys.stdout,sys.stderr):
@@ -613,9 +632,8 @@ def main(argv=None):
                     raise ValueError('wait timeout must be nonnegative')
                 return wait_for_run(run,args.timeout)
             result=read_result(run)
-            if args.action=='cancel' and result['status'] not in TERMINAL:
-                (run/'cancel.request').write_text(result['run_id'],encoding='utf-8')
-                print(json.dumps({'status':'cancel_requested','run_dir':str(run)},ensure_ascii=False))
+            if args.action=='cancel':
+                output(cancel_run(run))
                 return 0
             if args.action=='status':
                 result={k:result.get(k) for k in ('run_id','run_dir','status','thread_id','duration_s','execution','worker_alive','progress','pending_reconciliation')}

@@ -330,7 +330,7 @@ class Ticket:
             active = [r for r in live if r['active']]
             occupied_lanes = {r['lane'] for r in active if r['lane']}
             occupied_threads = {r['thread'].casefold() for r in active if r['thread']}
-            if len(active) >= LIMIT:
+            if len(active) >= min(LIMIT, self.req.get('max_parallel_lanes', LIMIT)):
                 return None
             for row in live:
                 if row['active'] or row['lane'] in occupied_lanes:
