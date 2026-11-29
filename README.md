@@ -59,13 +59,13 @@
 ### 方式 1（推荐）：通过 Antigravity CLI 从 GitHub 安装
 
 ```bash
-agy plugin install https://github.com/Starverse032/codex-subagent-skill.git
+agy plugin install https://github.com/Starverse032/antigravity-efficiency.git
 agy plugin enable antigravity-efficiency
 ```
 
 ### 方式 2：从 GitHub Release 下载安装包（免 Git）
 
-1. 前往 [Releases 页面](https://github.com/Starverse032/codex-subagent-skill/releases/latest) 下载 `antigravity-efficiency-v4.0.0.zip`（可选下载 `SHA256SUMS.txt` 校验完整性）并解压。
+1. 前往 [Releases 页面](https://github.com/Starverse032/antigravity-efficiency/releases/latest) 下载 `antigravity-efficiency-v4.0.0.zip`（可选下载 `SHA256SUMS.txt` 校验完整性）并解压。
 2. 运行 `agy plugin install <解压目录>`；或直接将解压后的文件夹放到 Antigravity 用户插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\antigravity-efficiency`
    - **macOS / Linux**：`~/.gemini/config/plugins/antigravity-efficiency`
@@ -74,8 +74,8 @@ agy plugin enable antigravity-efficiency
 ### 方式 3：本地克隆安装（适合二次开发）
 
 ```bash
-git clone https://github.com/Starverse032/codex-subagent-skill.git
-cd codex-subagent-skill
+git clone https://github.com/Starverse032/antigravity-efficiency.git
+cd antigravity-efficiency
 python scripts/validate_plugin.py --strict .
 python scripts/doctor.py
 agy plugin install .

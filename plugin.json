@@ -8,8 +8,8 @@
     "name": "Starverse032",
     "url": "https://github.com/Starverse032"
   },
-  "homepage": "https://github.com/Starverse032/codex-subagent-skill",
-  "repository": "https://github.com/Starverse032/codex-subagent-skill.git",
+  "homepage": "https://github.com/Starverse032/antigravity-efficiency",
+  "repository": "https://github.com/Starverse032/antigravity-efficiency.git",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "检查当前项目结构并用 Codex 协同完成复杂模块改造",
