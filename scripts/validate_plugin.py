@@ -137,8 +137,8 @@ def rule(root):
         demand(not re.match(r'\A\s*---(?:\r?\n|$)', data.decode('utf-8-sig')), 'always-on rule cannot have YAML frontmatter')
 
 
-def hooks(root):
-    group = jsonc(root/'hooks.json').get('codex-subagent')
+def hooks(root, name='antigravity-efficiency'):
+    group = jsonc(root/'hooks.json').get(name)
     demand(isinstance(group, dict) and group.keys() - {'enabled'} == EVENTS, 'missing or unknown lifecycle events')
     if 'enabled' in group:
         demand(type(group['enabled']) is bool, 'hook group enabled flag must be boolean')
@@ -216,12 +216,12 @@ def inspect(root, probe=True):
             return None
 
     data = check('plugin.json', lambda: manifest(root))
-    name, version = data or ('codex-subagent', None)
+    name, version = data or ('antigravity-efficiency', None)
     if (root/'SKILL.md').exists():
         report.append({'name':'SKILL.md','status':'WARN','detail':'legacy root Skill is ignored by Antigravity'})
-    check(f'skills/{name}/SKILL.md', lambda: skill(root,name,version))
+    check('skills/codex-subagent/SKILL.md', lambda: skill(root,'codex-subagent',version))
     check('rules/AGENTS.md', lambda: rule(root))
-    check('hooks.json', lambda: hooks(root))
+    check('hooks.json', lambda: hooks(root, name))
     script = check('mcp_config.json', lambda: mcp(root))
     if probe and script:
         python = check('MCP initialize + tools/list (9 tools)', lambda: handshake(root,script))

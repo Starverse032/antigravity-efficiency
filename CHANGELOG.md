@@ -2,7 +2,7 @@
 
 ## 4.0.0
 
-- 发布为 Antigravity 原生 Plugin 布局，包含 Skill、九个 stdio MCP 工具、主 Agent 规则和生命周期 Hooks。
+- 正式命名为 **Antigravity Efficiency**（`antigravity-efficiency`），发布为 Antigravity 原生 Plugin 布局，包含 `/codex-subagent` Skill、九个 stdio MCP 工具、主 Agent 规则和生命周期 Hooks。
 - 加入只读配置、精确权限提示、显式持续执行状态、插件校验器和结构化诊断。
 - 保留 v3 标准库 runner、可选 SDK 和旧记录的 CLI 查询入口。停止分发旧专属协调员。
 

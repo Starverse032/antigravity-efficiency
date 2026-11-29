@@ -3,7 +3,8 @@ import os
 from pathlib import Path
 import re
 
-SERVER = 'codex-subagent_codex'
+SERVER = 'antigravity-efficiency_codex'
+LEGACY_SERVERS = {'codex-subagent_codex', 'codex'}
 READ_TOOLS = {'codex_status', 'codex_wait', 'codex_list_threads', 'codex_doctor', 'codex_config'}
 DELEGATION_TOOLS = {'codex_run', 'codex_start', 'codex_cancel'}
 TOOLS = READ_TOOLS | DELEGATION_TOOLS | {'codex_task_state'}
@@ -26,13 +27,14 @@ def plugin_tool(call):
     name, args = call.get('name'), call.get('args', {})
     if not isinstance(name, str) or not isinstance(args, dict):
         return None, {}
-    if name == 'call_mcp_tool' and args.get('ServerName') in {SERVER, 'codex'}:
+    if name == 'call_mcp_tool' and args.get('ServerName') in {SERVER, *LEGACY_SERVERS}:
         tool = args.get('ToolName')
         inputs = args.get('Arguments', args.get('ToolArgs', args.get('ToolArguments',
                            args.get('Parameters', {}))))
     else:
-        tool = next((t for t in TOOLS if name in {
-            f'mcp__{SERVER}__{t}', f'{SERVER}/{t}', f'mcp_{SERVER}_{t}', f'{SERVER}_{t}'
+        servers = (SERVER, 'codex-subagent_codex')
+        tool = next((t for t in TOOLS for srv in servers if name in {
+            f'mcp__{srv}__{t}', f'{srv}/{t}', f'mcp_{srv}_{t}', f'{srv}_{t}'
         }), None)
         inputs = args
     return (tool if isinstance(tool, str) and tool in TOOLS else None), (

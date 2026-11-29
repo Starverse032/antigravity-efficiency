@@ -2,7 +2,7 @@
 
 ## 安装、启用与卸载
 
-在插件根目录运行 `agy plugin validate --strict .`，随后运行 `agy plugin install .`。也可放在目标工作区的 `.agents/plugins/codex-subagent/`，仅作用于该工作区。Antigravity App 在 Customizations → Installed 管理启用、禁用和卸载。终端对应 `agy plugin enable codex-subagent`、`agy plugin disable codex-subagent` 和 `agy plugin uninstall codex-subagent`。首次安装后可用 `agy plugin list --json` 核对版本和组件。
+在插件根目录运行 `agy plugin validate --strict .`，随后运行 `agy plugin install .`。也可放在目标工作区的 `.agents/plugins/antigravity-efficiency/`，仅作用于该工作区。Antigravity App 在 Customizations → Installed 管理启用、禁用和卸载。终端对应 `agy plugin enable antigravity-efficiency`、`agy plugin disable antigravity-efficiency` 和 `agy plugin uninstall antigravity-efficiency`。首次安装后可用 `agy plugin list --json` 核对版本和组件。
 
 通过 GitHub 安装时，如果发布仓库根目录本身就是 v4 插件目录，可将 GitHub 仓库 URL 传给 `agy plugin install`。如果根目录外还有一层项目目录，先下载或克隆发布版本，进入含 `plugin.json` 的目录后按本地方式安装。操作方式见 [官方插件指南](https://antigravity.google/docs/plugins?tab=cli)。
 
@@ -11,7 +11,7 @@
 ## 从 v2 或 v3 升级
 
 1. 暂停旧版提交，等后台任务结束，备份旧安装和需要保留的配置。v4 复用 v3 调度库。直接从 v2 升级时，首次接单迁移旧库前会创建一致性备份；活跃 v2 ticket 会阻止迁移。
-2. 用目标 v4 目录校验并安装，检查新版本在 Installed 中启用。确认 MCP 初始化后，移除旧独立 Skill 和已废弃协调员的宿主配置入口，避免同名组件重复出现。
+2. 用目标 v4 目录校验并安装，检查新版本在 Installed 中启用。确认 MCP 初始化后，移除旧独立 Skill、旧名 `codex-subagent` 插件目录和已废弃协调员的宿主配置入口，避免同名组件重复出现。
 3. 让不同宿主使用可访问的同一个共享状态目录。插件读 `codex.stateDir`，留空时继承 `CODEX_SUBAGENT_STATE_DIR` 或用户默认目录。旧运行记录可用 CLI 按绝对目录查询。
 4. 用 `list-threads --workdir DIR` 查找旧线程。显式传 `--resume UUID --lane NAME` 可为旧会话重新建立 lane。恢复旧版前先停止 v4 worker，再按需要恢复备份和旧入口。
 

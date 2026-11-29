@@ -14,7 +14,7 @@ class PolicyTests(unittest.TestCase):
 
     def mcp(self, name, **fields):
         return pre_tool_use({'toolCall':{'name':'call_mcp_tool','args':{
-            'ServerName':'codex-subagent_codex','ToolName':name,'Arguments':fields,
+            'ServerName':'antigravity-efficiency_codex','ToolName':name,'Arguments':fields,
         }}},self.config)
 
     def command(self, line, **kwargs):
@@ -22,7 +22,7 @@ class PolicyTests(unittest.TestCase):
             'Cwd':str(ROOT),'CommandLine':line,**kwargs}}},self.config)
 
     def test_defaults_allow_with_exact_read_scope(self):
-        expected = {'decision':'allow','permissionOverrides':['mcp(codex-subagent_codex/codex_status)']}
+        expected = {'decision':'allow','permissionOverrides':['mcp(antigravity-efficiency_codex/codex_status)']}
         self.assertEqual(self.mcp('codex_status'),expected)
         self.assertIn('permissionOverrides',self.mcp('codex_task_state',action='get'))
         for result in [self.mcp('codex_task_state',action='set'),self.mcp('codex_run'),
@@ -46,7 +46,7 @@ class PolicyTests(unittest.TestCase):
     def test_delegation_opt_in_keeps_acceptance_review(self):
         self.config['approvalAssist']['autoApproveCodexDelegation'] = True
         self.assertEqual(self.mcp('codex_start',workdir=str(ROOT),task='inspect')['permissionOverrides'],
-                         ['mcp(codex-subagent_codex/codex_start)'])
+                         ['mcp(antigravity-efficiency_codex/codex_start)'])
         self.assertNotIn('permissionOverrides',self.mcp('codex_run',workdir=str(ROOT),
                          task='inspect',checks=[['python','-c','code']]))
         self.assertNotIn('permissionOverrides',self.mcp('codex_start'))

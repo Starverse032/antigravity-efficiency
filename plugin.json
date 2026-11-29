@@ -1,7 +1,7 @@
 {
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
-  "name": "codex-subagent",
-  "displayName": "Codex Subagent",
+  "name": "antigravity-efficiency",
+  "displayName": "Antigravity Efficiency",
   "version": "4.0.0",
   "description": "面向 Google Antigravity 桌面客户端的多 Agent 协作与执行增强插件：提供标准库 Codex MCP 服务、确定性审批辅助、轻量任务持续执行控制与主 Agent 协作规则。",
   "author": {

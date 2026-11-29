@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/logo.svg" width="72" height="72" alt="Codex Subagent Logo" />
+  <img src="assets/logo.svg" width="72" height="72" alt="Antigravity Efficiency Logo" />
 </p>
 
-# Codex Subagent
+# Antigravity Efficiency
 
 **面向 Google Antigravity 的原生多 Agent 协作与执行增强插件**：让主 Agent（Gemini）在对话中直接通过结构化 MCP 工具委派本机 Codex CLI、跟踪状态并验收交付，同时优化频繁审批弹窗、任务提前中断与上下文浪费问题。
 
@@ -16,7 +16,7 @@
 ## 它能做什么（核心亮点）
 
 1. **原生 MCP 多 Agent 协作**
-   提供 9 个纯标准库 stdio MCP 工具（服务器名 `codex-subagent_codex`），主 Agent 通过结构化参数直接同步或后台委派本机 Codex，告别易出错的 Shell 拼接、引号转义与中文编码问题。
+   提供 9 个纯标准库 stdio MCP 工具（服务器名 `antigravity-efficiency_codex`），主 Agent 通过结构化参数直接同步或后台委派本机 Codex，告别易出错的 Shell 拼接、引号转义与中文编码问题。
 2. **零额外 API Key，复用本机 Codex 配置**
    自动发现本地 Codex CLI，直接继承你已有的登录态、默认模型与推理强度（effort），无需单独申请 API Key 或重复付费。
 3. **多任务并发与会话续接**
@@ -60,16 +60,16 @@
 
 ```bash
 agy plugin install https://github.com/Starverse032/codex-subagent-skill.git
-agy plugin enable codex-subagent
+agy plugin enable antigravity-efficiency
 ```
 
 ### 方式 2：从 GitHub Release 下载安装包（免 Git）
 
-1. 前往 [Releases 页面](https://github.com/Starverse032/codex-subagent-skill/releases/latest) 下载 `codex-subagent-plugin-v4.0.0.zip`（可选下载 `SHA256SUMS.txt` 校验完整性）并解压。
+1. 前往 [Releases 页面](https://github.com/Starverse032/codex-subagent-skill/releases/latest) 下载 `antigravity-efficiency-v4.0.0.zip`（可选下载 `SHA256SUMS.txt` 校验完整性）并解压。
 2. 运行 `agy plugin install <解压目录>`；或直接将解压后的文件夹放到 Antigravity 用户插件目录：
-   - **Windows**：`%USERPROFILE%\.gemini\config\plugins\codex-subagent`
-   - **macOS / Linux**：`~/.gemini/config/plugins/codex-subagent`
-3. 打开 Antigravity Desktop → **Customizations → Installed**，找到 **Codex Subagent** 并启用。
+   - **Windows**：`%USERPROFILE%\.gemini\config\plugins\antigravity-efficiency`
+   - **macOS / Linux**：`~/.gemini/config/plugins/antigravity-efficiency`
+3. 打开 Antigravity Desktop → **Customizations → Installed**，找到 **Antigravity Efficiency** 并启用。
 
 ### 方式 3：本地克隆安装（适合二次开发）
 
@@ -83,18 +83,18 @@ agy plugin install .
 
 ### 方式 4：仅对单个项目启用（工作区级安装）
 
-将插件目录复制到目标仓库的 `.agents/plugins/codex-subagent/`，即可仅在该工作区内生效。
+将插件目录复制到目标仓库的 `.agents/plugins/antigravity-efficiency/`，即可仅在该工作区内生效。
 
-### 从 v2 / v3 旧版独立 Skill 升级
+### 从 v2 / v3 旧版或旧名插件升级
 
 1. 暂停旧版任务提交并等待后台任务结束，备份旧目录与自定义配置。
-2. 按上述方式安装并启用 v4 插件，运行 `codex_doctor` 确认 MCP 初始化正常。
-3. 移除旧独立 Skill（如 `~/.gemini/config/skills/codex-subagent`）及旧协调员文件，避免同名 Skill 重复加载冲突。详参 [宿主集成与迁移](references/host-integration.md)。
+2. 按上述方式安装并启用 **Antigravity Efficiency**，运行 `codex_doctor` 确认 MCP 初始化正常。
+3. 移除旧独立 Skill（如 `~/.gemini/config/skills/codex-subagent`）、旧名插件目录（`~/.gemini/config/plugins/codex-subagent`）及旧协调员文件，避免同名组件重复加载冲突。详参 [宿主集成与迁移](references/host-integration.md)。
 
 ### 禁用与卸载
 
 - **图形界面**：在 Antigravity Desktop 的 **Customizations → Installed** 中点击禁用或卸载。
-- **命令行**：`agy plugin disable codex-subagent` 或 `agy plugin uninstall codex-subagent`。
+- **命令行**：`agy plugin disable antigravity-efficiency` 或 `agy plugin uninstall antigravity-efficiency`。
 
 ---
 
@@ -209,7 +209,7 @@ python scripts/codex_run.py list-threads --workdir /path/to/repo
 ## 目录结构与开发验证
 
 ```text
-codex-subagent/
+antigravity-efficiency/
 ├── plugin.json                    # Antigravity 插件清单
 ├── mcp_config.json                # stdio MCP 服务定义
 ├── hooks.json                     # PreToolUse / PostToolUse / Stop Hooks

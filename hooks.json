@@ -1,8 +1,8 @@
 {
-  "codex-subagent": {
+  "antigravity-efficiency": {
     "PreToolUse": [
       {
-        "matcher": "run_command|call_mcp_tool|.*codex-subagent.*",
+        "matcher": "run_command|call_mcp_tool|.*antigravity-efficiency.*|.*codex-subagent.*",
         "hooks": [
           {
             "type": "command",
@@ -14,7 +14,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "run_command|call_mcp_tool|.*codex-subagent.*",
+        "matcher": "run_command|call_mcp_tool|.*antigravity-efficiency.*|.*codex-subagent.*",
         "hooks": [
           {
             "type": "command",

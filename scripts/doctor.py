@@ -45,6 +45,9 @@ def diagnose(frontmatter_only=False):
         legacy = Path.home()/'.gemini/config/skills/codex-subagent'
         if legacy.is_dir():
             add('legacy Antigravity Skill', 'WARN', f'{legacy} · remove after confirming plugin migration')
+        old_plugin = Path.home()/'.gemini/config/plugins/codex-subagent'
+        if old_plugin.is_dir():
+            add('legacy plugin directory', 'WARN', f'{old_plugin} · remove renamed codex-subagent plugin to avoid duplicate loading')
     except (OSError, RuntimeError):
         pass
     return redact({'ok':all(row['status'] != 'FAIL' for row in checks),'checks':checks})
