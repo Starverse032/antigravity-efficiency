@@ -16,6 +16,7 @@ import uuid
 from .backends import backend_main, cli_command, resolve_runtime, probe_codex
 from .dispatch import (Ticket, abandon_task, list_threads, preflight, project_record,
                        prune_runs, reserve_task, state_dir)
+from .monitor import link_submitted_run
 from .processes import OwnedProcess, launch_flags, process_birth, owned_tree_stopped
 from .store import EXIT, TERMINAL, initial_result, read_json, write_json, plain_directory
 from .verify import RESPONSE_SCHEMA, verifier_main
@@ -299,7 +300,7 @@ def fingerprint(req, prompt, schema):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def submit(req, prompt, schema, *, reap_background=False):
+def submit(req, prompt, schema, *, reap_background=False, conversation_id=''):
     try:
         probe_codex(req['codex_path'],req['workdir'])
     except (ValueError,OSError,subprocess.SubprocessError) as exc:
@@ -324,6 +325,11 @@ def submit(req, prompt, schema, *, reap_background=False):
             if not (run/'result.json').exists():
                 abandon_task(req)
             raise
+    try:
+        link_submitted_run(Path(req['state_dir']), {**req, 'run_dir': str(run)}, prompt,
+                           explicit_conversation_id=conversation_id)
+    except (OSError, sqlite3.Error):
+        pass
     deadline=time.monotonic()+12
     while time.monotonic()<deadline:
         if (run/'accepted.json').is_file():

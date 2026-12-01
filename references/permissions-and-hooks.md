@@ -5,7 +5,7 @@
 依次查找 `CODEX_SUBAGENT_PLUGIN_CONFIG`、`$PLUGIN_DATA/config.json`、`~/.codex-subagent/plugin-config.json`。第一个已指定的路径决定覆盖文件位置。文件缺失时使用默认值，部分字段用 [默认配置](../config/plugin.defaults.json) 深度合并。插件工具只能读配置。配置类型无效时，`codex_doctor` 会报告问题，权限 Hook 会交回原生审批。
 
 - `codex` 控制默认后端、沙箱、执行超时、共享状态目录和插件允许的并发槽数。共享调度全局上限为 10。
-- `approvalAssist` 控制精确权限提示。按默认策略，`codex_wait` 等查询和 `codex_task_state` 的 `get` 动作可获辅助许可。委派、取消、带宿主验收命令的调用、任务状态写操作与 Shell 命令仍经过原生权限。
+- `approvalAssist` 控制精确权限提示。按默认策略，`codex_wait`、`codex_status`、`codex_panel`、`codex_panel_data` 等只读查询和 `codex_task_state` 的 `get` 动作可获辅助许可。委派、取消、带宿主验收命令的调用、任务状态写操作与 Shell 命令仍经过原生权限。
 - `continuousExecution` 控制延续的次数、时长和相同失败上限。任务状态在 `CODEX_SUBAGENT_TASK_STATE_DIR`、`$PLUGIN_DATA/tasks` 或 `~/.codex-subagent/tasks`。
 - `logging` 控制 MCP 诊断级别和附加脱敏。凭据模式始终脱敏。原始本地运行日志仍应按工作区权限管理。
 

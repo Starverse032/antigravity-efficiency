@@ -20,7 +20,8 @@ class MCPTests(unittest.TestCase):
                   for index,v in enumerate(VERSIONS)]
         events += [{'jsonrpc':'2.0','method':'notifications/initialized'},
                    {'jsonrpc':'2.0','id':10,'method':'ping'},
-                   {'jsonrpc':'2.0','id':11,'method':'tools/list'}]
+                   {'jsonrpc':'2.0','id':11,'method':'tools/list'},
+                   {'jsonrpc':'2.0','id':12,'method':'resources/list'}]
         payload = ''.join(json.dumps(event)+'\n' for event in events).encode()
         result = subprocess.run([sys.executable,'-B',str(ROOT/'scripts/mcp_server.py')],
                                 input=payload,capture_output=True,timeout=10)
@@ -28,7 +29,8 @@ class MCPTests(unittest.TestCase):
         rows = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual([row['result']['protocolVersion'] for row in rows[:4]],list(VERSIONS))
         self.assertEqual(rows[4]['result'],{})
-        self.assertEqual(len(rows[5]['result']['tools']),9)
+        self.assertEqual(len(rows[5]['result']['tools']),12)
+        self.assertEqual(rows[6]['result']['resources'][0]['mimeType'],'text/html;profile=mcp-app')
 
     def test_config_merge_redaction_and_path_precedence(self):
         scratch = ROOT/'tests/.work'

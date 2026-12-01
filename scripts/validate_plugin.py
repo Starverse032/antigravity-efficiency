@@ -16,6 +16,7 @@ TOP_LEVEL = {'$schema', 'name', 'displayName', 'version', 'description', 'logo',
              'suggestedPrompts', 'author', 'homepage', 'repository', 'disabled'}
 SEMVER = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
 EVENTS = {'PreToolUse', 'PostToolUse', 'Stop'}
+OPTIONAL_EVENTS = {'SessionStart'}
 
 
 def nonblank(value):
@@ -139,13 +140,15 @@ def rule(root):
 
 def hooks(root, name='antigravity-efficiency'):
     group = jsonc(root/'hooks.json').get(name)
-    demand(isinstance(group, dict) and group.keys() - {'enabled'} == EVENTS, 'missing or unknown lifecycle events')
+    demand(isinstance(group, dict), 'missing hook group')
+    keys = group.keys() - {'enabled'}
+    demand(EVENTS <= keys and keys <= (EVENTS | OPTIONAL_EVENTS), 'missing or unknown lifecycle events')
     if 'enabled' in group:
         demand(type(group['enabled']) is bool, 'hook group enabled flag must be boolean')
-    for event in sorted(EVENTS):
+    for event in sorted(keys):
         entries = group[event]
         demand(isinstance(entries, list) and entries, f'{event} must be a nonempty array')
-        if event != 'Stop':
+        if event not in {'Stop', 'SessionStart'}:
             handlers = []
             for entry in entries:
                 demand(isinstance(entry, dict) and nonblank(entry.get('matcher')), f'invalid {event} matcher')
@@ -180,10 +183,14 @@ def mcp(root):
 def handshake(root, script):
     commands = [
         {'jsonrpc':'2.0', 'id':1, 'method':'initialize',
-         'params':{'protocolVersion':'2025-11-25','capabilities':{},
+         'params':{'protocolVersion':'2025-11-25',
+                   'capabilities':{'extensions':{'io.modelcontextprotocol/ui':{'mimeTypes':['text/html;profile=mcp-app']}}},
                    'clientInfo':{'name':'plugin-validator', 'version':'1'}}},
         {'jsonrpc':'2.0', 'method':'notifications/initialized'},
         {'jsonrpc':'2.0', 'id':2, 'method':'tools/list'},
+        {'jsonrpc':'2.0', 'id':3, 'method':'resources/list'},
+        {'jsonrpc':'2.0', 'id':4, 'method':'resources/read',
+         'params':{'uri':'ui://antigravity-efficiency/monitor.html'}},
     ]
     data = ''.join(json.dumps(command)+'\n' for command in commands).encode('utf-8')
     python = shutil.which('python') or sys.executable
@@ -191,15 +198,40 @@ def handshake(root, script):
                             capture_output=True, timeout=12)
     demand(result.returncode == 0, f'MCP process returned exit {result.returncode}')
     messages = [json.loads(line) for line in result.stdout.decode('utf-8').splitlines()]
-    demand(len(messages) == 2 and [msg.get('id') for msg in messages] == [1, 2],
-           'invalid initialize/tools/list response')
-    demand(messages[0].get('result', {}).get('protocolVersion') == '2025-11-25',
+    demand(len(messages) == 4 and [msg.get('id') for msg in messages] == [1, 2, 3, 4],
+           'invalid initialize/tools/resources response')
+    init_res = messages[0].get('result', {})
+    demand(init_res.get('protocolVersion') == '2025-11-25',
            'MCP protocol negotiation failed')
+    demand('resources' in init_res.get('capabilities', {}),
+           'MCP server must declare resources capability for MCP App')
     tools = messages[1].get('result', {}).get('tools', [])
     expected = {'codex_run','codex_start','codex_wait','codex_status','codex_cancel',
-                'codex_list_threads','codex_doctor','codex_task_state','codex_config'}
-    demand(len(tools) == 9 and {tool['name'] for tool in tools} == expected,
-           'MCP server must expose the nine expected tools')
+                'codex_list_threads','codex_doctor','codex_task_state','codex_config',
+                'codex_panel','codex_panel_data','codex_panel_send'}
+    demand(len(tools) == len(expected) and {tool['name'] for tool in tools} == expected,
+           'MCP server must expose the twelve expected tools')
+    by_name = {tool['name']: tool for tool in tools}
+    panel_meta = by_name['codex_panel'].get('_meta', {})
+    demand(panel_meta.get('ui', {}).get('resourceUri') == 'ui://antigravity-efficiency/monitor.html',
+           'codex_panel must declare ui.resourceUri')
+    entrypoints = panel_meta.get('com.google.antigravity/ui', {}).get('entrypoints', [])
+    demand({e.get('type') for e in entrypoints} >= {'aux_pane', 'global'},
+           'codex_panel must expose aux_pane and global entrypoints')
+    demand(by_name['codex_panel_data'].get('_meta', {}).get('ui', {}).get('visibility') == ['app'],
+           'codex_panel_data must restrict visibility to app')
+    demand(by_name['codex_panel_send'].get('_meta', {}).get('ui', {}).get('visibility') == ['app'],
+           'codex_panel_send must restrict visibility to app')
+    resources = messages[2].get('result', {}).get('resources', [])
+    demand(any(r.get('uri') == 'ui://antigravity-efficiency/monitor.html'
+               and r.get('mimeType') == 'text/html;profile=mcp-app' for r in resources),
+           'resources/list must include the MCP App HTML resource')
+    contents = messages[3].get('result', {}).get('contents', [])
+    demand(len(contents) == 1 and contents[0].get('mimeType') == 'text/html;profile=mcp-app',
+           'resources/read must return text/html;profile=mcp-app')
+    html = contents[0].get('text', '')
+    demand(html.startswith('<!DOCTYPE html>') and '__MCP_EXT_APPS__' in html and len(html.encode('utf-8')) < 10*1024*1024,
+           'invalid or oversized MCP App HTML bundle')
     return python
 
 
@@ -224,7 +256,7 @@ def inspect(root, probe=True):
     check('hooks.json', lambda: hooks(root, name))
     script = check('mcp_config.json', lambda: mcp(root))
     if probe and script:
-        python = check('MCP initialize + tools/list (9 tools)', lambda: handshake(root,script))
+        python = check('MCP initialize + tools/list + UI app (12 tools)', lambda: handshake(root,script))
         if python:
             report[-1]['detail'] = f'Python: {python}'
     return report

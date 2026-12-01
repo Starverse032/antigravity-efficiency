@@ -17,7 +17,7 @@ class PluginManifestTests(unittest.TestCase):
     def test_release_layout_and_real_mcp_handshake(self):
         result = inspect(ROOT)
         self.assertTrue(all(row['status'] == 'PASS' for row in result), result)
-        self.assertTrue(any('9 tools' in row['name'] for row in result))
+        self.assertTrue(any('12 tools' in row['name'] for row in result))
         self.assertLessEqual((ROOT/'rules/AGENTS.md').stat().st_size, 4096)
 
     def test_jsonc_comments_and_trailing_commas(self):

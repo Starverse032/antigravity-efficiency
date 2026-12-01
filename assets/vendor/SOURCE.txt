@@ -1,0 +1,2 @@
+@modelcontextprotocol/ext-apps 2.0.4 (MIT / Apache-2.0)
+https://www.npmjs.com/package/@modelcontextprotocol/ext-apps

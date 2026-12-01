@@ -1,0 +1,2116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Codex 子 Agent 监控</title>
+<style>
+  :root {
+    color-scheme: dark light;
+    /* Codex Desktop inspired palette with Host theme integration */
+    --sidebar-bg: var(--color-background-secondary, light-dark(#f4f5f8, #14161b));
+    --canvas-bg: var(--color-background-primary, light-dark(#ffffff, #0e1015));
+    --surface-1: light-dark(#eef1f6, #1a1d24);
+    --surface-hover: light-dark(#e7ebf3, #1f232c);
+    --surface-active: light-dark(#dfe6f2, #252934);
+    --bd-subtle: var(--color-border-primary, light-dark(rgba(15, 23, 42, 0.1), rgba(255, 255, 255, 0.08)));
+    --bd-strong: var(--color-border-secondary, light-dark(rgba(15, 23, 42, 0.16), rgba(255, 255, 255, 0.14)));
+
+    --fg-1: var(--color-text-primary, light-dark(#12151c, #eceff4));
+    --fg-2: var(--color-text-secondary, light-dark(#4e586a, #9aa4b6));
+    --fg-3: var(--color-text-tertiary, light-dark(#7e889b, #697386));
+
+    --codex-blue: #2f81f7;
+    --codex-blue-glow: rgba(47, 129, 247, 0.38);
+    --bubble-bg: linear-gradient(180deg, #1b4382 0%, #15366c 100%);
+    --bubble-bd: rgba(96, 165, 250, 0.24);
+    --bubble-fg: #f3f7ff;
+    --bubble-code-bg: rgba(9, 21, 44, 0.55);
+
+    --ok-fg: light-dark(#15803d, #4ade80);
+    --ok-bg: light-dark(rgba(22, 163, 74, 0.1), rgba(74, 222, 128, 0.12));
+    --warn-fg: light-dark(#b45309, #fbbf24);
+    --warn-bg: light-dark(rgba(217, 119, 6, 0.1), rgba(251, 191, 36, 0.12));
+    --err-fg: light-dark(#dc2626, #f87171);
+    --err-bg: light-dark(rgba(220, 38, 38, 0.1), rgba(248, 113, 113, 0.12));
+
+    --sans: var(--font-sans, "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif);
+    --mono: var(--font-mono, ui-monospace, "Cascadia Code", "JetBrains Mono", Consolas, monospace);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--canvas-bg);
+    color: var(--fg-1);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .app {
+    display: flex;
+    height: 100%;
+    min-height: 400px;
+    overflow: hidden;
+    background: var(--canvas-bg);
+  }
+
+  /* Left Sidebar (Codex Desktop Style) */
+  .sidebar {
+    width: 272px;
+    min-width: 224px;
+    max-width: 340px;
+    background: var(--sidebar-bg);
+    border-right: 1px solid var(--bd-subtle);
+    display: flex;
+    flex-direction: column;
+    flex-shrink: 0;
+  }
+
+  .sidebar-head {
+    padding: 12px 12px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .sidebar-brand {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 14px;
+    font-weight: 650;
+    letter-spacing: -0.01em;
+    color: var(--fg-1);
+    min-width: 0;
+  }
+  .sidebar-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .icon-btn {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--fg-2);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background .12s ease, color .12s ease;
+  }
+  .icon-btn:hover { background: var(--surface-hover); color: var(--fg-1); }
+  .icon-btn.active {
+    background: rgba(47, 129, 247, 0.16);
+    color: var(--codex-blue);
+    border-color: rgba(47, 129, 247, 0.3);
+  }
+
+  .scope-bar {
+    padding: 0 12px 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .scope-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--bd-subtle);
+    background: var(--surface-1);
+    color: var(--fg-2);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: all .14s ease;
+    width: 100%;
+    justify-content: space-between;
+  }
+  .scope-pill-btn:hover { background: var(--surface-hover); color: var(--fg-1); }
+  .scope-pill-btn.all-on {
+    border-color: rgba(47, 129, 247, 0.4);
+    background: rgba(47, 129, 247, 0.12);
+    color: var(--fg-1);
+  }
+  .scope-switch {
+    width: 28px;
+    height: 16px;
+    border-radius: 999px;
+    background: var(--bd-strong);
+    position: relative;
+    transition: background .15s ease;
+    flex-shrink: 0;
+  }
+  .scope-switch::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #ffffff;
+    transition: transform .15s ease;
+  }
+  .scope-pill-btn.all-on .scope-switch { background: var(--codex-blue); }
+  .scope-pill-btn.all-on .scope-switch::after { transform: translateX(12px); }
+
+  .search-wrap {
+    padding: 0 12px 8px;
+    display: none;
+  }
+  .search-wrap.open { display: block; }
+  .search-input {
+    width: 100%;
+    padding: 5px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--bd-subtle);
+    background: var(--canvas-bg);
+    color: var(--fg-1);
+    font: inherit;
+    font-size: 12px;
+    outline: none;
+  }
+  .search-input:focus { border-color: var(--codex-blue); }
+
+  .sidebar-section-label {
+    padding: 4px 14px 4px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--fg-3);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .session-list {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 2px 8px 12px;
+  }
+
+  /* Single-line Codex Desktop session row + hover marquee + blue dot */
+  .session-row {
+    height: 34px;
+    padding: 0 10px;
+    margin-bottom: 2px;
+    border-radius: 8px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    color: var(--fg-2);
+    transition: background .1s ease, color .1s ease;
+    user-select: none;
+  }
+  .session-row:hover {
+    background: var(--surface-hover);
+    color: var(--fg-1);
+  }
+  .session-row.selected {
+    background: var(--surface-active);
+    color: var(--fg-1);
+    font-weight: 500;
+  }
+  .row-title-clip {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    position: relative;
+  }
+  .row-title-inner {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
+    font-size: 12.5px;
+    line-height: 20px;
+  }
+  .session-row.marquee-active .row-title-inner {
+    max-width: none;
+    overflow: visible;
+    text-overflow: clip;
+    will-change: transform;
+    animation: marquee-pan var(--marquee-dur, 4s) ease-in-out infinite alternate;
+  }
+  @keyframes marquee-pan {
+    0%, 16% { transform: translateX(0); }
+    84%, 100% { transform: translateX(var(--marquee-dist, 0px)); }
+  }
+
+  /* Codex Blue Dot Indicator */
+  .codex-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .codex-dot.new {
+    background: var(--codex-blue);
+  }
+  .codex-dot.running {
+    background: var(--codex-blue);
+    box-shadow: 0 0 0 3px var(--codex-blue-glow);
+    animation: blue-pulse 1.5s ease-in-out infinite;
+  }
+  .codex-dot.error {
+    background: var(--warn-fg);
+  }
+  @keyframes blue-pulse {
+    0%, 100% { transform: scale(1); opacity: 1; }
+    50% { transform: scale(1.18); opacity: 0.72; }
+  }
+
+  .sidebar-foot {
+    padding: 8px 12px;
+    border-top: 1px solid var(--bd-subtle);
+    font-size: 11px;
+    color: var(--fg-3);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .sync-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mini-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--ok-fg);
+    flex-shrink: 0;
+  }
+  .mini-dot.off { background: var(--fg-3); }
+
+  /* Right Main Conversation Canvas */
+  .main-pane {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    background: var(--canvas-bg);
+    overflow: hidden;
+  }
+
+  .chat-topbar {
+    height: 44px;
+    padding: 0 16px;
+    border-bottom: 1px solid var(--bd-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+  .mobile-back {
+    display: none;
+    padding: 4px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--bd-subtle);
+    background: var(--surface-1);
+    color: var(--fg-1);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .topbar-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--fg-1);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .topbar-tag {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--bd-subtle);
+    background: var(--surface-1);
+    color: var(--fg-2);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .topbar-tag.sync { color: var(--ok-fg); border-color: rgba(74, 222, 128, 0.25); background: var(--ok-bg); }
+  .topbar-tag.locked { color: var(--warn-fg); border-color: rgba(251, 191, 36, 0.28); background: var(--warn-bg); }
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .btn-sm {
+    font: inherit;
+    font-size: 11.5px;
+    padding: 4px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--bd-subtle);
+    background: var(--surface-1);
+    color: var(--fg-1);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    white-space: nowrap;
+  }
+  .btn-sm:hover { background: var(--surface-hover); }
+  .btn-sm.danger { color: var(--err-fg); background: var(--err-bg); border-color: rgba(248, 113, 113, 0.3); }
+
+  /* Chat Stream (Scrollable) */
+  .chat-scroll {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 18px 22px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+  }
+
+  .turn-block {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: 920px;
+    width: 100%;
+    min-width: 0;
+    margin: 0 auto;
+  }
+
+  /* Right-aligned Antigravity Delegation Bubble */
+  .delegation-wrap {
+    align-self: flex-end;
+    max-width: 82%;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+  }
+  .delegation-bubble {
+    max-width: 100%;
+    min-width: 0;
+    background: var(--bubble-bg);
+    border: 1px solid var(--bubble-bd);
+    border-radius: 14px;
+    padding: 12px 15px;
+    color: var(--bubble-fg);
+    font-size: 13px;
+    line-height: 1.52;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    overflow-x: hidden;
+    position: relative;
+  }
+  .delegation-body {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .delegation-body.clamped {
+    max-height: 220px;
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+    mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+  }
+  .bubble-toggle {
+    margin-top: 6px;
+    background: transparent;
+    border: none;
+    padding: 2px 0;
+    color: rgba(226, 236, 255, 0.9);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .bubble-toggle:hover { color: #ffffff; text-decoration: underline; }
+  .msg-meta {
+    font-size: 11px;
+    color: var(--fg-3);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  /* Collapsible Tool Calls + Active-Only Reasoning (Harness feel) */
+  .harness-trace {
+    align-self: flex-start;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .reasoning-live {
+    display: inline-flex;
+    align-items: flex-start;
+    gap: 7px;
+    font-size: 12px;
+    color: var(--fg-2);
+    padding: 4px 2px;
+    font-style: italic;
+  }
+  .reasoning-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--codex-blue);
+    margin-top: 6px;
+    flex-shrink: 0;
+    animation: blue-pulse 1.3s ease-in-out infinite;
+  }
+
+  .tools-disclosure {
+    border: 1px solid var(--bd-subtle);
+    border-radius: 10px;
+    background: var(--surface-1);
+    overflow: hidden;
+  }
+  .tools-summary {
+    padding: 7px 11px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--fg-2);
+    user-select: none;
+    transition: background .1s ease;
+  }
+  .tools-summary:hover { background: var(--surface-hover); color: var(--fg-1); }
+  .tools-summary-left {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .chevron {
+    display: inline-block;
+    font-size: 10px;
+    transition: transform .14s ease;
+    color: var(--fg-3);
+    flex-shrink: 0;
+  }
+  .tools-disclosure.expanded .chevron { transform: rotate(90deg); }
+  .tools-body {
+    display: none;
+    border-top: 1px solid var(--bd-subtle);
+    padding: 6px 8px;
+    flex-direction: column;
+    gap: 4px;
+    background: var(--canvas-bg);
+  }
+  .tools-disclosure.expanded .tools-body { display: flex; }
+
+  .step-item {
+    border-radius: 7px;
+    border: 1px solid var(--bd-subtle);
+    background: var(--surface-1);
+    overflow: hidden;
+  }
+  .step-head {
+    padding: 5px 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 11.5px;
+  }
+  .step-head:hover { background: var(--surface-hover); }
+  .step-name {
+    font-weight: 600;
+    color: var(--fg-1);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .step-sum {
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--fg-2);
+    font-family: var(--mono);
+    font-size: 11px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .step-exit {
+    font-family: var(--mono);
+    font-size: 10.5px;
+    padding: 0 5px;
+    border-radius: 4px;
+    flex-shrink: 0;
+  }
+  .step-exit.ok { color: var(--ok-fg); background: var(--ok-bg); }
+  .step-exit.err { color: var(--err-fg); background: var(--err-bg); }
+  .step-detail {
+    display: none;
+    border-top: 1px solid var(--bd-subtle);
+    padding: 7px 9px;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--fg-2);
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 220px;
+    overflow-y: auto;
+    background: var(--canvas-bg);
+  }
+  .step-item.open .step-detail { display: block; }
+
+  /* Left-aligned Codex Reply (Clean flat Codex Desktop typography) */
+  .codex-reply {
+    align-self: flex-start;
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    color: var(--fg-1);
+    font-size: 13.5px;
+    line-height: 1.6;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .codex-reply-pending {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--fg-2);
+    font-size: 12.5px;
+    padding: 4px 0;
+  }
+  .reply-err {
+    margin-top: 6px;
+    padding: 8px 11px;
+    border-radius: 8px;
+    border: 1px solid rgba(248, 113, 113, 0.28);
+    background: var(--err-bg);
+    color: var(--err-fg);
+    font-size: 12px;
+    white-space: pre-wrap;
+  }
+  .reply-artifacts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+  }
+  .artifact-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 6px;
+    border: 1px solid var(--bd-subtle);
+    background: var(--surface-1);
+    color: var(--fg-2);
+    font-family: var(--mono);
+    font-size: 11px;
+    cursor: pointer;
+  }
+  .artifact-chip:hover { background: var(--surface-hover); color: var(--fg-1); }
+  .artifact-chip.ok { color: var(--ok-fg); border-color: rgba(74, 222, 128, 0.25); background: var(--ok-bg); cursor: default; }
+  .artifact-chip.fail { color: var(--err-fg); border-color: rgba(248, 113, 113, 0.25); background: var(--err-bg); cursor: default; }
+
+  .reply-footer {
+    margin-top: 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    color: var(--fg-3);
+    font-size: 11.5px;
+  }
+  .ghost-action {
+    border: none;
+    background: transparent;
+    color: var(--fg-3);
+    padding: 2px 6px;
+    border-radius: 5px;
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .ghost-action:hover { background: var(--surface-1); color: var(--fg-1); }
+
+  /* Minimal Markdown styles */
+  .md {
+    min-width: 0;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+  .md h1, .md h2, .md h3 {
+    margin: 10px 0 6px;
+    font-weight: 650;
+    line-height: 1.35;
+  }
+  .md h1 { font-size: 15px; }
+  .md h2 { font-size: 14px; }
+  .md h3 { font-size: 13px; }
+  .md h1:first-child, .md h2:first-child, .md h3:first-child, .md p:first-child { margin-top: 0; }
+  .md p { margin: 6px 0; }
+  .md ul, .md ol { margin: 6px 0; padding-left: 18px; }
+  .md li { margin: 2px 0; }
+  .md code.inline {
+    font-family: var(--mono);
+    font-size: 0.9em;
+    padding: 1px 5px;
+    border-radius: 4px;
+    background: rgba(127, 140, 165, 0.16);
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .delegation-bubble .md code.inline { background: var(--bubble-code-bg); color: #e2ecff; }
+  .md pre.code-block {
+    margin: 8px 0;
+    padding: 9px 11px;
+    border-radius: 8px;
+    border: 1px solid var(--bd-subtle);
+    background: var(--surface-1);
+    font-family: var(--mono);
+    font-size: 11.5px;
+    max-width: 100%;
+    overflow-x: auto;
+    white-space: pre;
+  }
+  .delegation-bubble .md pre.code-block {
+    background: var(--bubble-code-bg);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: #eef4ff;
+  }
+  .md a.md-link {
+    color: light-dark(#0969da, #58a6ff);
+    text-decoration: none;
+    cursor: pointer;
+    font-weight: 500;
+    word-break: break-all;
+  }
+  .md a.md-link:hover {
+    text-decoration: underline;
+    color: light-dark(#0550ae, #79c0ff);
+  }
+  .delegation-bubble .md a.md-link {
+    color: #dbeafe;
+    text-decoration: underline;
+  }
+  .md-mention {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 6px;
+    border-radius: 5px;
+    background: rgba(47, 129, 247, 0.14);
+    color: light-dark(#0969da, #79c0ff);
+    font-size: 0.92em;
+    font-weight: 500;
+  }
+  .delegation-bubble .md-mention {
+    background: rgba(255, 255, 255, 0.14);
+    color: #eef4ff;
+  }
+
+  /* Queued non-locking intervention cards */
+  .queue-section {
+    max-width: 820px;
+    width: 100%;
+    margin: 4px auto 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .queue-item-wrap {
+    align-self: flex-end;
+    max-width: min(82%, 620px);
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 3px;
+  }
+  .queue-bubble {
+    max-width: 100%;
+    min-width: 0;
+    padding: 9px 13px;
+    border-radius: 14px 14px 4px 14px;
+    border: 1px dashed rgba(47, 129, 247, 0.55);
+    background: rgba(47, 129, 247, 0.12);
+    color: var(--fg-1);
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+
+  /* Bottom Codex-Desktop-style Non-Locking Composer */
+  .composer-shell {
+    flex-shrink: 0;
+    padding: 6px 24px 14px;
+    background: linear-gradient(180deg, transparent 0%, var(--canvas-bg) 22%);
+  }
+  .composer-box {
+    max-width: 820px;
+    margin: 0 auto;
+    border-radius: 16px;
+    border: 1px solid var(--bd-strong);
+    background: var(--surface-1);
+    padding: 10px 12px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color .14s ease, box-shadow .14s ease;
+  }
+  .composer-box:focus-within {
+    border-color: rgba(47, 129, 247, 0.6);
+    box-shadow: 0 0 0 2px rgba(47, 129, 247, 0.14);
+  }
+  .composer-box.disabled { opacity: 0.65; }
+  .composer-input {
+    width: 100%;
+    min-height: 22px;
+    max-height: 120px;
+    resize: none;
+    border: none;
+    background: transparent;
+    color: var(--fg-1);
+    font: inherit;
+    font-size: 13px;
+    line-height: 1.5;
+    outline: none;
+    padding: 2px 4px;
+  }
+  .composer-input::placeholder { color: var(--fg-3); }
+  .composer-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .composer-bar-left, .composer-bar-right {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .composer-select, .composer-pill {
+    font: inherit;
+    font-size: 11.5px;
+    color: var(--fg-2);
+    background: var(--canvas-bg);
+    border: 1px solid var(--bd-subtle);
+    border-radius: 999px;
+    padding: 3px 9px;
+    cursor: pointer;
+    outline: none;
+  }
+  .composer-select:hover, .composer-pill:hover {
+    color: var(--fg-1);
+    border-color: var(--bd-strong);
+  }
+  .composer-pill.hidden { display: none; }
+  .composer-lock-hint {
+    font-size: 11px;
+    color: var(--fg-3);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .composer-lock-hint.warn { color: var(--warn-fg); }
+  .composer-lock-hint.ok { color: var(--codex-blue); }
+  .composer-model-tag {
+    font-size: 11px;
+    color: var(--fg-3);
+    font-family: var(--mono);
+    white-space: nowrap;
+  }
+  .composer-send-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    border: none;
+    background: var(--codex-blue);
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: opacity .12s ease, transform .1s ease;
+  }
+  .composer-send-btn:hover:not(:disabled) { opacity: 0.92; transform: translateY(-1px); }
+  .composer-send-btn:disabled {
+    background: var(--surface-active);
+    color: var(--fg-3);
+    cursor: not-allowed;
+  }
+
+  /* Empty State */
+  .empty-state {
+    margin: auto;
+    text-align: center;
+    max-width: 380px;
+    padding: 28px 18px;
+    color: var(--fg-2);
+  }
+  .empty-title {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--fg-1);
+    margin-bottom: 6px;
+  }
+  .empty-desc {
+    font-size: 12px;
+    color: var(--fg-2);
+    margin-bottom: 14px;
+  }
+  .btn-primary {
+    font: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 6px 13px;
+    border-radius: 7px;
+    border: 1px solid rgba(47, 129, 247, 0.45);
+    background: rgba(47, 129, 247, 0.18);
+    color: var(--fg-1);
+    cursor: pointer;
+  }
+  .btn-primary:hover { background: rgba(47, 129, 247, 0.28); }
+
+  /* Responsive narrow aux_pane (< 680px) */
+  @media (max-width: 680px) {
+    .sidebar { width: 100%; max-width: 100%; border-right: none; }
+    .app[data-narrow-view="chat"] .sidebar { display: none; }
+    .app:not([data-narrow-view="chat"]) .main-pane { display: none; }
+    .app[data-narrow-view="chat"] .mobile-back { display: inline-flex; }
+    .delegation-wrap { max-width: 92%; }
+    .chat-scroll { padding: 14px 12px 12px; }
+    .composer-shell { padding: 4px 12px 10px; }
+  }
+
+  .toast {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    padding: 7px 12px;
+    border-radius: 8px;
+    background: var(--surface-active);
+    border: 1px solid var(--bd-strong);
+    color: var(--fg-1);
+    font-size: 12px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .15s ease;
+    z-index: 30;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<div class="app" id="appRoot" data-narrow-view="list">
+  <aside class="sidebar">
+    <div class="sidebar-head">
+      <div class="sidebar-brand">
+        <span style="display:inline-flex;width:16px;height:16px;border-radius:4px;background:rgba(47,129,247,0.18);color:var(--codex-blue);align-items:center;justify-content:center;font-size:11px;font-weight:700">C</span>
+        <span>Codex 子 Agent</span>
+      </div>
+      <div class="sidebar-actions">
+        <button class="icon-btn" id="searchToggleBtn" title="搜索子 Agent">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        </button>
+        <button class="icon-btn active" id="autoRefreshBtn" title="每 2.5 秒实时同步">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div class="scope-bar">
+      <button class="scope-pill-btn" id="scopeToggleBtn" title="默认仅显示当前 Antigravity 会话开启的子 Agent；点击手动开启显示全部">
+        <span id="scopeText">当前会话子 Agent</span>
+        <span style="display:inline-flex;align-items:center;gap:6px">
+          <span id="scopeCount" style="color:var(--fg-3);font-variant-numeric:tabular-nums">0</span>
+          <span class="scope-switch" aria-hidden="true"></span>
+        </span>
+      </button>
+    </div>
+
+    <div class="search-wrap" id="searchWrap">
+      <input class="search-input" id="searchInput" type="search" placeholder="筛选标题、Lane、Thread ID..." />
+    </div>
+
+    <div class="sidebar-section-label">
+      <span id="listSectionLabel">子 Agent 列表</span>
+      <span id="listUpdatedAt"></span>
+    </div>
+
+    <div class="session-list" id="sessionList"></div>
+
+    <div class="sidebar-foot">
+      <span class="sync-inline" id="desktopSyncFoot">
+        <span class="mini-dot off" id="syncDot"></span>
+        <span id="syncText">桌面端同步检查中</span>
+      </span>
+      <span id="activeConvHint" style="font-family:var(--mono)"></span>
+    </div>
+  </aside>
+
+  <section class="main-pane">
+    <header class="chat-topbar" id="chatTopbar">
+      <div class="topbar-left">
+        <button class="mobile-back" id="mobileBackBtn">← 列表</button>
+        <div class="topbar-title" id="topbarTitle">Codex 子 Agent 对话</div>
+        <span class="topbar-tag" id="topbarLane" style="display:none"></span>
+        <span class="topbar-tag" id="topbarSync" style="display:none"></span>
+      </div>
+      <div class="topbar-actions" id="topbarActions"></div>
+    </header>
+
+    <div class="chat-scroll" id="chatScroll">
+      <div class="empty-state" id="emptyPlaceholder">
+        <div class="empty-title">暂无选中的子 Agent 会话</div>
+        <div class="empty-desc">仅展示 Antigravity 委派的 Codex 子 Agent，并保持与 Codex Desktop 同步。</div>
+      </div>
+    </div>
+
+    <div class="composer-shell" id="composerShell">
+      <div class="composer-box disabled" id="composerBox">
+        <textarea class="composer-input" id="composerInput" rows="1" placeholder="请选择一个 Codex 子 Agent 会话后在此发送指令..."></textarea>
+        <div class="composer-bar">
+          <div class="composer-bar-left">
+            <select class="composer-select" id="composerModeSelect" title="选择介入方式（默认严格不抢锁）">
+              <option value="auto">智能不抢锁</option>
+              <option value="queue">Codex 队列</option>
+              <option value="agent">转交主 Agent</option>
+            </select>
+            <button type="button" class="composer-pill" id="composerSandboxBtn" title="切换接力执行的沙箱模式">workspace-write</button>
+            <span class="composer-lock-hint" id="composerLockHint"></span>
+          </div>
+          <div class="composer-bar-right">
+            <span class="composer-model-tag" id="composerModelTag"></span>
+            <button type="button" class="composer-send-btn" id="composerSendBtn" title="发送（Enter 发送 · Shift+Enter 换行）" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M5 12l7-7 7 7"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<!--__EXT_APPS_SDK__-->
+
+<script>
+(function () {
+  const sdk = window.__MCP_EXT_APPS__;
+  const app = new sdk.App({ name: 'Codex Harness Monitor', version: '4.1.0' }, {});
+  const ANY_SCHEMA = { '~standard': { version: 1, vendor: 'antigravity-efficiency', validate: (value) => ({ value }) } };
+
+  const state = {
+    scope: 'current', // 'current' (default) | 'all'
+    search: '',
+    autoRefresh: true,
+    snapshot: null,
+    snapshotSig: '',
+    detail: null,
+    detailSig: '',
+    selectedRunDir: '',
+    selectedThreadId: '',
+    composerMode: 'auto', // 'auto' | 'queue' | 'agent'
+    composerSandbox: 'workspace-write',
+    composerSending: false,
+    readRuns: new Set(),
+    expandedPrompts: new Set(),
+    expandedToolGroups: new Set(),
+    expandedSteps: new Set(),
+    capabilities: {},
+    inFlightSnap: false,
+    inFlightDetail: false,
+    timer: null,
+  };
+
+  const els = {
+    root: document.getElementById('appRoot'),
+    searchToggleBtn: document.getElementById('searchToggleBtn'),
+    searchWrap: document.getElementById('searchWrap'),
+    searchInput: document.getElementById('searchInput'),
+    autoRefreshBtn: document.getElementById('autoRefreshBtn'),
+    scopeToggleBtn: document.getElementById('scopeToggleBtn'),
+    scopeText: document.getElementById('scopeText'),
+    scopeCount: document.getElementById('scopeCount'),
+    listSectionLabel: document.getElementById('listSectionLabel'),
+    listUpdatedAt: document.getElementById('listUpdatedAt'),
+    sessionList: document.getElementById('sessionList'),
+    syncDot: document.getElementById('syncDot'),
+    syncText: document.getElementById('syncText'),
+    activeConvHint: document.getElementById('activeConvHint'),
+    mobileBackBtn: document.getElementById('mobileBackBtn'),
+    topbarTitle: document.getElementById('topbarTitle'),
+    topbarLane: document.getElementById('topbarLane'),
+    topbarSync: document.getElementById('topbarSync'),
+    topbarActions: document.getElementById('topbarActions'),
+    chatScroll: document.getElementById('chatScroll'),
+    composerShell: document.getElementById('composerShell'),
+    composerBox: document.getElementById('composerBox'),
+    composerInput: document.getElementById('composerInput'),
+    composerModeSelect: document.getElementById('composerModeSelect'),
+    composerSandboxBtn: document.getElementById('composerSandboxBtn'),
+    composerLockHint: document.getElementById('composerLockHint'),
+    composerModelTag: document.getElementById('composerModelTag'),
+    composerSendBtn: document.getElementById('composerSendBtn'),
+    toast: document.getElementById('toast'),
+  };
+
+  function esc(val) {
+    return String(val == null ? '' : val)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function showToast(msg) {
+    els.toast.textContent = msg;
+    els.toast.classList.add('show');
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => els.toast.classList.remove('show'), 2200);
+  }
+
+  function applyTheme(ctx) {
+    if (!ctx) return;
+    try {
+      if (ctx.theme) sdk.applyDocumentTheme(ctx.theme);
+      if (ctx.styles && ctx.styles.variables) sdk.applyHostStyleVariables(ctx.styles.variables);
+      if (ctx.styles && ctx.styles.css && ctx.styles.css.fonts) sdk.applyHostFonts(ctx.styles.css.fonts);
+    } catch (_) {}
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return '';
+    try {
+      const d = new Date(ts * 1000);
+      const pad = (n) => String(n).padStart(2, '0');
+      return (d.getMonth() + 1) + '月' + d.getDate() + '日 ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function fmtClock(ts) {
+    if (!ts) return '';
+    try {
+      return new Date(ts * 1000).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function toLocalFileUri(raw) {
+    let clean = String(raw || '').trim();
+    if (!clean) return '';
+    let suffixless = clean.replace(/#L\d+(?:-L?\d+)?$/i, '').replace(/:(\d+)(?::\d+)?$/, '');
+    if (/^file:\/\//i.test(suffixless)) return suffixless;
+    if (/^\/[A-Za-z]:[\\/]/.test(suffixless)) suffixless = suffixless.slice(1);
+    if (/^[A-Za-z]:[\\/]/.test(suffixless)) {
+      const normalized = suffixless.replace(/\\/g, '/');
+      return 'file:///' + encodeURI(normalized).replace(/#/g, '%23').replace(/\?/g, '%3F');
+    }
+    if (suffixless.startsWith('/') && !suffixless.startsWith('//')) {
+      return 'file://' + encodeURI(suffixless);
+    }
+    return '';
+  }
+
+  function buildLinkHtml(labelText, rawHref) {
+    const href = String(rawHref || '').trim();
+    const safeLabel = renderPlainInline(labelText);
+    if (/^plugin:\/\//i.test(href)) {
+      return '<span class="md-mention" title="' + esc(href) + '">' + safeLabel + '</span>';
+    }
+    if (/^https?:\/\//i.test(href)) {
+      return '<a class="md-link" href="#" data-ext-url="' + esc(href) + '" title="打开链接: ' + esc(href) + '">' + safeLabel + '</a>';
+    }
+    const localUri = toLocalFileUri(href);
+    if (localUri) {
+      const cleanTip = href.replace(/^\//, '');
+      return '<a class="md-link" href="#" data-file-uri="' + esc(localUri) + '" data-raw-path="' + esc(cleanTip) + '" title="打开文件: ' + esc(cleanTip) + '">' + safeLabel + '</a>';
+    }
+    return esc('[' + labelText + '](' + rawHref + ')');
+  }
+
+  function renderPlainInline(raw) {
+    let out = esc(raw);
+    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    return out;
+  }
+
+  // XSS-safe Markdown inline renderer supporting code spans, clickable file/web links, and bold text
+  function renderInlineMd(raw) {
+    if (!raw) return '';
+    const tokens = [];
+    const stash = (html) => {
+      const key = '\x00T' + tokens.length + '\x00';
+      tokens.push(html);
+      return key;
+    };
+
+    // 1. Preserve inline code first so links inside backticks stay literal code
+    let work = String(raw).replace(/`([^`\n]+)`/g, (_, code) => stash('<code class="inline">' + esc(code) + '</code>'));
+
+    // 2. Angle-bracket Markdown links: [label](</path/with spaces or (parens)>)
+    work = work.replace(/\[([^\]\n]+)\]\(<([^>\n]+)>\)/g, (_, label, href) => stash(buildLinkHtml(label, href)));
+
+    // 3. Standard Markdown links: [label](href)
+    work = work.replace(/\[([^\]\n]+)\]\(([^)\s]+)\)/g, (_, label, href) => stash(buildLinkHtml(label, href)));
+
+    // 4. Bare web or file:// URLs
+    work = work.replace(/\b((?:https?|file):\/\/[^\s<>"'`)\]，。；！？、）】]+)/gi, (_, url) => {
+      const cleaned = url.replace(/[.,;:!?]+$/, '');
+      const trail = url.slice(cleaned.length);
+      return stash(buildLinkHtml(cleaned, cleaned)) + trail;
+    });
+
+    // 5. Escape plain text, apply bold, and restore stashed HTML tokens
+    let out = renderPlainInline(work);
+    out = out.replace(/\x00T(\d+)\x00/g, (_, idx) => tokens[Number(idx)] || '');
+    return out;
+  }
+
+  function renderMarkdown(text) {
+    if (!text) return '';
+    const raw = String(text);
+    const lines = raw.split(/\r?\n/);
+    let html = '<div class="md">';
+    let inCode = false;
+    let codeBuf = [];
+    let listType = null;
+
+    function closeList() {
+      if (listType) {
+        html += '</' + listType + '>';
+        listType = null;
+      }
+    }
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (line.trim().startsWith('```')) {
+        closeList();
+        if (!inCode) {
+          inCode = true;
+          codeBuf = [];
+        } else {
+          html += '<pre class="code-block">' + esc(codeBuf.join('\n')) + '</pre>';
+          inCode = false;
+          codeBuf = [];
+        }
+        continue;
+      }
+      if (inCode) {
+        codeBuf.push(line);
+        continue;
+      }
+      const trimmed = line.trim();
+      if (!trimmed) {
+        closeList();
+        continue;
+      }
+      const hMatch = /^(#{1,3})\s+(.+)$/.exec(trimmed);
+      if (hMatch) {
+        closeList();
+        const lvl = hMatch[1].length;
+        html += '<h' + lvl + '>' + renderInlineMd(hMatch[2]) + '</h' + lvl + '>';
+        continue;
+      }
+      const ulMatch = /^[-*]\s+(.+)$/.exec(trimmed);
+      if (ulMatch) {
+        if (listType !== 'ul') {
+          closeList();
+          listType = 'ul';
+          html += '<ul>';
+        }
+        html += '<li>' + renderInlineMd(ulMatch[1]) + '</li>';
+        continue;
+      }
+      const olMatch = /^\d+\.\s+(.+)$/.exec(trimmed);
+      if (olMatch) {
+        if (listType !== 'ol') {
+          closeList();
+          listType = 'ol';
+          html += '<ol>';
+        }
+        html += '<li>' + renderInlineMd(olMatch[1]) + '</li>';
+        continue;
+      }
+      closeList();
+      html += '<p>' + renderInlineMd(line) + '</p>';
+    }
+    if (inCode && codeBuf.length) {
+      html += '<pre class="code-block">' + esc(codeBuf.join('\n')) + '</pre>';
+    }
+    closeList();
+    html += '</div>';
+    return html;
+  }
+
+  async function copyText(text, label) {
+    if (!text) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast(label || '已复制');
+        return;
+      }
+    } catch (_) {}
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); showToast(label || '已复制'); } catch (_) {}
+    document.body.removeChild(ta);
+  }
+
+  function renderSidebar() {
+    const snap = state.snapshot;
+    const isAll = state.scope === 'all';
+    els.scopeToggleBtn.classList.toggle('all-on', isAll);
+    els.scopeText.textContent = isAll ? '全部子 Agent (手动)' : '当前会话子 Agent';
+
+    if (!snap) {
+      els.sessionList.innerHTML = '<div class="empty-state"><div class="empty-desc">正在读取子 Agent 状态...</div></div>';
+      return;
+    }
+
+    const c = snap.counts || {};
+    els.scopeCount.textContent = isAll
+      ? String(c.all_subagents || 0)
+      : (c.current_subagents || 0) + ' / ' + (c.all_subagents || 0);
+    els.listUpdatedAt.textContent = fmtClock(snap.generated_at);
+    els.syncDot.className = 'mini-dot' + (snap.desktop_sync_available ? '' : ' off');
+    els.syncText.textContent = snap.desktop_sync_available ? '桌面端同步已连接' : '仅本地子 Agent';
+    els.activeConvHint.textContent = snap.active_conversation_id ? snap.active_conversation_id.slice(0, 8) : '';
+
+    const runs = snap.runs || [];
+    if (!runs.length) {
+      const msg = state.scope === 'current'
+        ? '当前 Antigravity 会话尚未创建 Codex 子 Agent'
+        : '暂无符合条件的 Codex 子 Agent';
+      const actionBtn = (state.scope === 'current' && (c.all_subagents || 0) > 0)
+        ? '<button class="btn-primary" id="switchAllBtn">手动查看全部子 Agent (' + esc(c.all_subagents) + ')</button>'
+        : '';
+      els.sessionList.innerHTML = '<div class="empty-state" style="padding:26px 10px">' +
+        '<div class="empty-desc">' + esc(msg) + '</div>' + actionBtn + '</div>';
+      const sw = document.getElementById('switchAllBtn');
+      if (sw) {
+        sw.addEventListener('click', () => {
+          state.scope = 'all';
+          state.snapshotSig = '';
+          fetchSnapshot();
+        });
+      }
+      return;
+    }
+
+    els.sessionList.innerHTML = runs.map((r) => {
+      const selected = state.selectedRunDir
+        ? (r.run_dir === state.selectedRunDir)
+        : (state.selectedThreadId && r.thread_id === state.selectedThreadId);
+      const isRead = state.readRuns.has(r.run_dir);
+      const showDot = r.dot_state === 'running' || r.dot_state === 'error' || (r.dot_state === 'new' && !isRead && !selected);
+      const dotHtml = showDot
+        ? '<span class="codex-dot ' + esc(r.dot_state) + '" title="' + esc(r.dot_hint) + '"></span>'
+        : '';
+      const tip = r.display_title +
+        (r.run_count > 1 ? ' (' + r.run_count + ' 次委派)' : '') +
+        (r.desktop_synced_ahead ? ' · 已同步桌面端最新对话' : '') +
+        ' · ' + r.dot_hint;
+      return '<div class="session-row' + (selected ? ' selected' : '') + '" ' +
+        'data-run="' + esc(r.run_dir) + '" data-tid="' + esc(r.thread_id || '') + '" title="' + esc(tip) + '">' +
+        '<div class="row-title-clip"><span class="row-title-inner">' + esc(r.display_title) + '</span></div>' +
+        dotHtml + '</div>';
+    }).join('');
+
+    els.sessionList.querySelectorAll('.session-row').forEach((row) => {
+      row.addEventListener('click', () => {
+        const runDir = row.getAttribute('data-run') || '';
+        const tid = row.getAttribute('data-tid') || '';
+        state.selectedRunDir = runDir;
+        state.selectedThreadId = tid;
+        if (runDir) state.readRuns.add(runDir);
+        els.root.setAttribute('data-narrow-view', 'chat');
+        state.snapshotSig = '';
+        renderSidebar();
+        fetchDetail(true);
+      });
+
+      // Only scroll title horizontally on hover if text truly overflows container
+      row.addEventListener('mouseenter', () => {
+        const clip = row.querySelector('.row-title-clip');
+        const inner = row.querySelector('.row-title-inner');
+        if (!clip || !inner) return;
+        inner.style.maxWidth = 'none';
+        inner.style.overflow = 'visible';
+        const overflow = inner.scrollWidth - clip.clientWidth;
+        inner.style.maxWidth = '';
+        inner.style.overflow = '';
+        if (overflow > 4) {
+          const dist = overflow + 14;
+          const dur = Math.min(9, Math.max(2.6, dist / 28)).toFixed(2) + 's';
+          inner.style.setProperty('--marquee-dist', '-' + dist + 'px');
+          inner.style.setProperty('--marquee-dur', dur);
+          row.classList.add('marquee-active');
+        }
+      });
+      row.addEventListener('mouseleave', () => {
+        row.classList.remove('marquee-active');
+      });
+    });
+  }
+
+  function renderTopbar(detail) {
+    const run = detail && detail.run;
+    if (!run) {
+      els.topbarTitle.textContent = 'Codex 子 Agent 对话';
+      els.topbarLane.style.display = 'none';
+      els.topbarSync.style.display = 'none';
+      els.topbarActions.innerHTML = '';
+      return;
+    }
+
+    els.topbarTitle.textContent = run.display_title || 'Codex 子 Agent';
+    const turnTotal = run.total_turns || (detail.turns || []).length;
+    if (run.lane) {
+      els.topbarLane.style.display = 'inline-flex';
+      els.topbarLane.textContent = 'lane: ' + run.lane + (turnTotal > 1 ? ' · ' + turnTotal + ' 轮' : '');
+    } else if (turnTotal > 1) {
+      els.topbarLane.style.display = 'inline-flex';
+      els.topbarLane.textContent = turnTotal + ' 轮对话';
+    } else {
+      els.topbarLane.style.display = 'none';
+    }
+
+    if (run.writer_lock === 'locked') {
+      els.topbarSync.className = 'topbar-tag locked';
+      els.topbarSync.style.display = 'inline-flex';
+      els.topbarSync.textContent = run.desktop_synced_ahead ? '桌面端打开中 · 已同步最新' : '桌面端打开中（写锁占用）';
+    } else if (run.desktop_synced) {
+      els.topbarSync.className = 'topbar-tag sync';
+      els.topbarSync.style.display = 'inline-flex';
+      const label = run.project_name ? ('已同步 · ' + run.project_name) : '已同步 Codex Desktop';
+      els.topbarSync.textContent = run.desktop_synced_ahead ? (label + ' · 最新') : label;
+    } else {
+      els.topbarSync.style.display = 'none';
+    }
+
+    const caps = state.capabilities || {};
+    let acts = '';
+    if (run.active && run.run_dir) {
+      acts += '<button class="btn-sm danger" id="btnCancelRun">取消运行</button>';
+    }
+    if (run.thread_id) {
+      acts += '<button class="btn-sm" id="btnCopyResume" title="' + esc(detail.resume_command) + '">复制 Resume</button>';
+    }
+    if (caps.updateModelContext) {
+      acts += '<button class="btn-sm" id="btnAttachCtx">附加到对话</button>';
+    }
+    if (caps.message) {
+      acts += '<button class="btn-sm" id="btnFollowMsg">继续跟进</button>';
+    }
+    els.topbarActions.innerHTML = acts;
+
+    const btnCancel = document.getElementById('btnCancelRun');
+    if (btnCancel) {
+      btnCancel.addEventListener('click', async () => {
+        if (!btnCancel.dataset.confirm) {
+          btnCancel.dataset.confirm = '1';
+          btnCancel.textContent = '确认取消？';
+          setTimeout(() => { if (btnCancel.isConnected) { delete btnCancel.dataset.confirm; btnCancel.textContent = '取消运行'; } }, 3000);
+          return;
+        }
+        try {
+          await app.callServerTool({ name: 'codex_cancel', arguments: { run_dir: run.run_dir } });
+          showToast('已请求取消当前子 Agent');
+          fetchSnapshot();
+          fetchDetail(true);
+        } catch (err) {
+          showToast('取消失败: ' + (err && err.message ? err.message : err));
+        }
+      });
+    }
+
+    const btnCopyResume = document.getElementById('btnCopyResume');
+    if (btnCopyResume) {
+      btnCopyResume.addEventListener('click', () => copyText(detail.resume_command || ('codex exec resume ' + run.thread_id), '已复制 resume 命令'));
+    }
+
+    const btnAttachCtx = document.getElementById('btnAttachCtx');
+    if (btnAttachCtx) {
+      btnAttachCtx.addEventListener('click', async () => {
+        const lastTurn = (detail.turns || []).slice(-1)[0];
+        const summary = lastTurn && lastTurn.assistant_reply ? lastTurn.assistant_reply.slice(0, 1200) : '';
+        try {
+          await app.updateModelContext({
+            content: [{
+              type: 'text',
+              text: 'Codex 子 Agent [' + run.display_title + '] (thread_id=' + run.thread_id + ', status=' + run.status + ')\n' + summary,
+            }],
+          });
+          showToast('已附加到下一条消息');
+        } catch (_) {
+          showToast('附加上下文失败');
+        }
+      });
+    }
+
+    const btnFollowMsg = document.getElementById('btnFollowMsg');
+    if (btnFollowMsg) {
+      btnFollowMsg.addEventListener('click', async () => {
+        try {
+          await app.sendMessage({
+            role: 'user',
+            content: [{ type: 'text', text: '请核查并跟进 Codex 子 Agent `' + run.thread_id + '`（' + run.display_title + '）的结果。' }],
+          });
+          showToast('已发送跟进指令');
+        } catch (_) {
+          showToast('发送失败');
+        }
+      });
+    }
+  }
+
+  function buildStepsSummary(steps, active) {
+    if (!steps || !steps.length) return '';
+    const cmds = steps.filter((s) => s.kind === 'command').length;
+    const files = steps.filter((s) => s.kind === 'file_change').length;
+    const other = steps.length - cmds - files;
+    const parts = [];
+    if (cmds) parts.push('命令 ' + cmds);
+    if (files) parts.push('文件修改 ' + files);
+    if (other) parts.push('工具 ' + other);
+    const prefix = active ? '正在调用 ' : '已执行 ';
+    return prefix + steps.length + ' 项工具过程（' + parts.join(' · ') + '）';
+  }
+
+  async function openFileTarget(uri, rawPath) {
+    if (!uri && !rawPath) return;
+    if (uri) {
+      try {
+        const res = await app.request({
+          method: 'com.google.antigravity/toggle-aux-pane',
+          params: { tabType: 'fileView', uri },
+        }, ANY_SCHEMA);
+        if (!res || !res.isError) return;
+      } catch (_) {}
+      try {
+        if (typeof app.openLink === 'function') {
+          await app.openLink({ url: uri });
+          return;
+        }
+      } catch (_) {}
+    }
+    copyText(rawPath || uri, '已复制路径到剪贴板');
+  }
+
+  async function openExternalUrl(url) {
+    if (!url) return;
+    try {
+      if (typeof app.openLink === 'function') {
+        await app.openLink({ url });
+        return;
+      }
+    } catch (_) {}
+    copyText(url, '已复制链接到剪贴板');
+  }
+
+  function syncComposerHeight() {
+    const ta = els.composerInput;
+    if (!ta) return;
+    ta.style.height = 'auto';
+    ta.style.height = Math.min(120, Math.max(22, ta.scrollHeight)) + 'px';
+  }
+
+  function updateComposerState(detail) {
+    const run = detail && detail.run;
+    const hasThread = Boolean(run && run.thread_id);
+    els.composerBox.classList.toggle('disabled', !hasThread || state.composerSending);
+    els.composerInput.disabled = !hasThread || state.composerSending;
+
+    if (!run) {
+      els.composerInput.placeholder = '请选择一个 Codex 子 Agent 会话后在此介入对话...';
+      els.composerLockHint.textContent = '';
+      els.composerLockHint.className = 'composer-lock-hint';
+      els.composerModelTag.textContent = '';
+      els.composerSandboxBtn.classList.add('hidden');
+      els.composerSendBtn.disabled = true;
+      return;
+    }
+    if (!hasThread) {
+      els.composerInput.placeholder = '当前子 Agent 尚未生成 thread_id，等待就绪后可介入...';
+      els.composerLockHint.textContent = '等待分配线程 ID';
+      els.composerLockHint.className = 'composer-lock-hint';
+      els.composerModelTag.textContent = '';
+      els.composerSandboxBtn.classList.add('hidden');
+      els.composerSendBtn.disabled = true;
+      return;
+    }
+
+    const lock = run.writer_lock;
+    const isAgent = state.composerMode === 'agent';
+    const isQueueOnly = state.composerMode === 'queue' || (state.composerMode === 'auto' && lock === 'locked');
+    els.composerSandboxBtn.classList.toggle('hidden', isAgent || isQueueOnly);
+    els.composerSandboxBtn.textContent = state.composerSandbox === 'read-only' ? '只读 read-only' : '可写 workspace-write';
+
+    if (isAgent) {
+      els.composerInput.placeholder = '向 Antigravity 主 Agent 发送协调要求（不直接接触 Codex 写锁）...';
+      els.composerLockHint.textContent = '交由主 Agent 协调发送';
+      els.composerLockHint.className = 'composer-lock-hint ok';
+    } else if (isQueueOnly) {
+      els.composerInput.placeholder = lock === 'locked'
+        ? '桌面端持有写锁 — 输入内容将安全加入 Codex 队列（不抢锁）'
+        : '输入内容将加入 Codex 官方队列等待按序处理（不抢锁）';
+      els.composerLockHint.textContent = lock === 'locked' ? '● 桌面写锁占用 · 自动入队不抢锁' : '● Codex 队列 · 不抢锁';
+      els.composerLockHint.className = 'composer-lock-hint ' + (lock === 'locked' ? 'warn' : 'ok');
+    } else if (run.active) {
+      els.composerInput.placeholder = '当前子 Agent 执行中 — 输入内容将进入排班队列等待接力（不抢锁）';
+      els.composerLockHint.textContent = '● 运行中 · 自动排班接力不抢锁';
+      els.composerLockHint.className = 'composer-lock-hint ok';
+    } else {
+      els.composerInput.placeholder = '继续介入当前 Codex 子 Agent 会话（Enter 发送 · Shift+Enter 换行）';
+      els.composerLockHint.textContent = '● 空闲 · 异步接力';
+      els.composerLockHint.className = 'composer-lock-hint ok';
+    }
+
+    const modelText = [run.model || 'Codex', run.effort || ''].filter(Boolean).join(' · ');
+    els.composerModelTag.textContent = modelText;
+    const hasDraft = Boolean((els.composerInput.value || '').trim());
+    els.composerSendBtn.disabled = state.composerSending || !hasDraft;
+  }
+
+  function renderChatStream(detail) {
+    renderTopbar(detail);
+    updateComposerState(detail);
+    if (!detail || !(detail.turns || []).length) {
+      const snap = state.snapshot;
+      const c = (snap && snap.counts) || {};
+      const emptyBtn = (state.scope === 'current' && (c.all_subagents || 0) > 0)
+        ? '<button class="btn-primary" id="mainSwitchAllBtn">手动开启显示全部子 Agent (' + esc(c.all_subagents) + ')</button>'
+        : '';
+      const emptyMsg = (state.scope === 'current' && (c.current_subagents || 0) === 0)
+        ? '当前 Antigravity 会话还没有创建 Codex 子 Agent。<br/>主 Agent 调用 Codex 后将在此实时呈现委派气泡、折叠工具链与 Codex 答复。'
+        : '从左侧选择一个 Codex 子 Agent 会话开始查看实时对话。';
+      els.chatScroll.innerHTML = '<div class="empty-state">' +
+        '<div class="empty-title">Codex 子 Agent Harness</div>' +
+        '<div class="empty-desc">' + emptyMsg + '</div>' + emptyBtn + '</div>';
+      const b = document.getElementById('mainSwitchAllBtn');
+      if (b) {
+        b.addEventListener('click', () => {
+          state.scope = 'all';
+          state.snapshotSig = '';
+          fetchSnapshot();
+        });
+      }
+      return;
+    }
+
+    let html = '';
+    for (const t of detail.turns) {
+      const turnId = String(t.id || t.run_dir);
+      const isPromptLong = (t.user_prompt || '').length > 420 || (t.user_prompt || '').split('\n').length > 8;
+      const promptOpen = state.expandedPrompts.has(turnId);
+
+      html += '<div class="turn-block" data-turn="' + esc(turnId) + '">';
+
+      // 1) RIGHT: Antigravity 主 Agent 委派 / Codex Desktop 用户介入气泡
+      if (t.user_prompt) {
+        const who = t.source === 'desktop' ? (t.trigger === 'remote_ios' ? '移动端输入' : 'Codex Desktop') : '主 Agent 委派';
+        html += '<div class="delegation-wrap">' +
+          '<div class="delegation-bubble">' +
+            '<div class="delegation-body' + (isPromptLong && !promptOpen ? ' clamped' : '') + '">' + renderMarkdown(t.user_prompt) + '</div>' +
+            (isPromptLong ? '<button class="bubble-toggle" data-prompt-toggle="' + esc(turnId) + '">' + (promptOpen ? '收起 ⌃' : '显示更多 ⌄') + '</button>' : '') +
+          '</div>' +
+          '<div class="msg-meta">' +
+            '<span>' + esc(who) + '</span>' +
+            (t.lane ? '<span>lane: ' + esc(t.lane) + '</span>' : '') +
+            '<span>' + esc(fmtTime(t.prompt_timestamp)) + '</span>' +
+          '</div>' +
+        '</div>';
+      }
+
+      // 2) MIDDLE (Harness Trace):
+      //    - Active-only reasoning (automatically hidden once reply completes)
+      //    - Tool calls collapsed by default, click to expand/collapse details
+      const showReasoning = Boolean(t.active && t.reasoning);
+      const steps = t.steps || [];
+      if (showReasoning || steps.length > 0) {
+        html += '<div class="harness-trace">';
+        if (showReasoning) {
+          html += '<div class="reasoning-live"><span class="reasoning-dot"></span><span>思考过程：' + esc(t.reasoning) + '</span></div>';
+        }
+        if (steps.length > 0) {
+          const groupExpanded = state.expandedToolGroups.has(turnId);
+          html += '<div class="tools-disclosure' + (groupExpanded ? ' expanded' : '') + '">' +
+            '<div class="tools-summary" data-group-toggle="' + esc(turnId) + '">' +
+              '<div class="tools-summary-left"><span class="chevron">▸</span><span>' + esc(buildStepsSummary(steps, t.active)) + '</span></div>' +
+              '<span style="font-size:11px;color:var(--fg-3)">' + (groupExpanded ? '点击收起' : '点击展开详情') + '</span>' +
+            '</div>' +
+            '<div class="tools-body">' +
+              steps.map((s, sidx) => {
+                const sid = turnId + '::' + (s.id || sidx);
+                const sOpen = state.expandedSteps.has(sid);
+                const exitHtml = s.exit_code != null
+                  ? '<span class="step-exit ' + (s.exit_code === 0 ? 'ok' : 'err') + '">exit ' + esc(s.exit_code) + '</span>'
+                  : (s.status === 'running' ? '<span class="codex-dot running"></span>' : '');
+                const detailText = [s.input ? '输入:\n' + s.input : '', s.output ? '输出:\n' + s.output : ''].filter(Boolean).join('\n\n');
+                return '<div class="step-item' + (sOpen ? ' open' : '') + '">' +
+                  '<div class="step-head" data-step-toggle="' + esc(sid) + '">' +
+                    '<span class="step-name">' + esc(s.name || s.kind) + '</span>' +
+                    '<span class="step-sum">' + esc(s.summary || '') + '</span>' +
+                    exitHtml +
+                  '</div>' +
+                  (detailText ? '<div class="step-detail">' + esc(detailText) + '</div>' : '') +
+                '</div>';
+              }).join('') +
+            '</div>' +
+          '</div>';
+        }
+        html += '</div>';
+      }
+
+      // 3) LEFT: Codex 答复（扁平简洁 Codex Desktop 风格）
+      html += '<div class="codex-reply">';
+      if (t.assistant_reply) {
+        html += renderMarkdown(t.assistant_reply);
+      } else if (t.active) {
+        html += '<div class="codex-reply-pending"><span class="codex-dot running"></span><span>Codex 子 Agent 正在处理中…</span></div>';
+      } else if (!(t.errors || []).length) {
+        html += '<div class="codex-reply-pending" style="color:var(--fg-3)">本轮尚无答复内容（' + esc(t.status) + '）</div>';
+      }
+
+      if ((t.errors || []).length && t.status !== 'ok') {
+        html += '<div class="reply-err">' + esc(t.errors.join('\n')) + '</div>';
+      }
+
+      const files = t.changed_files || [];
+      const ver = t.verification;
+      if (files.length || (ver && ver.status && ver.status !== 'not_run')) {
+        html += '<div class="reply-artifacts">';
+        if (ver && ver.status && ver.status !== 'not_run') {
+          html += '<span class="artifact-chip ' + (ver.status === 'passed' ? 'ok' : 'fail') + '">验收: ' + esc(ver.status) + '</span>';
+        }
+        for (const f of files) {
+          html += '<span class="artifact-chip" data-open-uri="' + esc(f.uri || '') + '" title="在 Antigravity 右栏打开">' + esc(f.path) + '</span>';
+        }
+        html += '</div>';
+      }
+
+      if (t.assistant_reply || !t.active) {
+        html += '<div class="reply-footer">' +
+          '<span>' + esc(fmtClock(t.reply_timestamp || t.prompt_timestamp)) + '</span>' +
+          (t.assistant_reply ? '<button class="ghost-action" data-copy-reply="' + esc(turnId) + '">复制答复</button>' : '') +
+        '</div>';
+      }
+
+      html += '</div></div>'; // close codex-reply + turn-block
+    }
+
+    const qItems = detail.queued_items || [];
+    if (qItems.length) {
+      html += '<div class="queue-section">';
+      for (const q of qItems) {
+        html += '<div class="queue-item-wrap">' +
+          '<div class="queue-bubble">' + esc(q.text || '') + '</div>' +
+          '<div class="msg-meta"><span>' + esc(q.source_label || '排队中（未抢锁）') + '</span><span>' + esc(fmtClock(q.created_at)) + '</span></div>' +
+        '</div>';
+      }
+      html += '</div>';
+    }
+
+    const wasNearBottom = (els.chatScroll.scrollHeight - els.chatScroll.scrollTop - els.chatScroll.clientHeight) < 80;
+    const prevTop = els.chatScroll.scrollTop;
+    els.chatScroll.innerHTML = html;
+
+    // Bind toggles without losing poll stability
+    els.chatScroll.querySelectorAll('[data-prompt-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-prompt-toggle');
+        if (state.expandedPrompts.has(id)) state.expandedPrompts.delete(id);
+        else state.expandedPrompts.add(id);
+        state.detailSig = '';
+        renderChatStream(state.detail);
+      });
+    });
+
+    els.chatScroll.querySelectorAll('[data-group-toggle]').forEach((hdr) => {
+      hdr.addEventListener('click', () => {
+        const id = hdr.getAttribute('data-group-toggle');
+        if (state.expandedToolGroups.has(id)) state.expandedToolGroups.delete(id);
+        else state.expandedToolGroups.add(id);
+        state.detailSig = '';
+        renderChatStream(state.detail);
+      });
+    });
+
+    els.chatScroll.querySelectorAll('[data-step-toggle]').forEach((hdr) => {
+      hdr.addEventListener('click', () => {
+        const id = hdr.getAttribute('data-step-toggle');
+        if (state.expandedSteps.has(id)) state.expandedSteps.delete(id);
+        else state.expandedSteps.add(id);
+        state.detailSig = '';
+        renderChatStream(state.detail);
+      });
+    });
+
+    els.chatScroll.querySelectorAll('[data-copy-reply]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-copy-reply');
+        const found = (state.detail.turns || []).find((x) => String(x.id || x.run_dir) === id);
+        if (found && found.assistant_reply) copyText(found.assistant_reply, '已复制 Codex 答复');
+      });
+    });
+
+    els.chatScroll.querySelectorAll('[data-open-uri]').forEach((chip) => {
+      chip.addEventListener('click', (e) => {
+        e.preventDefault();
+        openFileTarget(chip.getAttribute('data-open-uri'), chip.textContent);
+      });
+    });
+
+    els.chatScroll.querySelectorAll('[data-file-uri]').forEach((lnk) => {
+      lnk.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openFileTarget(lnk.getAttribute('data-file-uri'), lnk.getAttribute('data-raw-path'));
+      });
+    });
+
+    els.chatScroll.querySelectorAll('[data-ext-url]').forEach((lnk) => {
+      lnk.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        openExternalUrl(lnk.getAttribute('data-ext-url'));
+      });
+    });
+
+    if (wasNearBottom) {
+      els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
+    } else {
+      els.chatScroll.scrollTop = prevTop;
+    }
+  }
+
+  function applySnapshot(snap) {
+    if (!snap || typeof snap !== 'object') return;
+    state.snapshot = snap;
+    const runs = snap.runs || [];
+    const stillExists = runs.some((r) => (state.selectedRunDir && r.run_dir === state.selectedRunDir) || (state.selectedThreadId && r.thread_id === state.selectedThreadId));
+    if (!stillExists) {
+      if (runs.length) {
+        state.selectedRunDir = runs[0].run_dir;
+        state.selectedThreadId = runs[0].thread_id || '';
+        state.readRuns.add(state.selectedRunDir);
+        state.detailSig = '';
+      } else {
+        state.selectedRunDir = '';
+        state.selectedThreadId = '';
+        state.detail = null;
+        state.detailSig = '';
+        renderChatStream(null);
+      }
+    }
+    const sig = JSON.stringify([state.scope, state.selectedRunDir, Array.from(state.readRuns), runs, snap.active_conversation_id]);
+    if (sig !== state.snapshotSig) {
+      const top = els.sessionList.scrollTop;
+      state.snapshotSig = sig;
+      renderSidebar();
+      els.sessionList.scrollTop = top;
+    }
+    if ((state.selectedRunDir || state.selectedThreadId) && !state.detail) {
+      fetchDetail(false);
+    }
+  }
+
+  function applyDetail(detail) {
+    if (!detail || typeof detail !== 'object') return;
+    const cancelBtn = document.getElementById('btnCancelRun');
+    if (cancelBtn && cancelBtn.dataset.confirm) return;
+    const sig = JSON.stringify([detail.run, detail.turns, detail.queued_items]);
+    if (sig === state.detailSig && state.detail) return;
+    state.detail = detail;
+    state.detailSig = sig;
+    if (detail.run && (detail.run.sandbox === 'read-only' || detail.run.sandbox === 'workspace-write') && !state._userSandboxChoice) {
+      state.composerSandbox = detail.run.sandbox;
+    }
+    renderChatStream(detail);
+  }
+
+  async function fetchSnapshot() {
+    if (state.inFlightSnap) return;
+    state.inFlightSnap = true;
+    try {
+      const res = await app.callServerTool({
+        name: 'codex_panel_data',
+        arguments: {
+          action: 'snapshot',
+          scope: state.scope,
+          search: state.search || '',
+          limit: 40,
+        },
+      });
+      if (res && res.structuredContent) {
+        applySnapshot(res.structuredContent);
+      }
+    } catch (_) {
+    } finally {
+      state.inFlightSnap = false;
+    }
+  }
+
+  async function fetchDetail(force) {
+    if ((!state.selectedRunDir && !state.selectedThreadId) || state.inFlightDetail) return;
+    const args = { action: 'detail' };
+    if (state.selectedRunDir) args.run_dir = state.selectedRunDir;
+    if (state.selectedThreadId) args.thread_id = state.selectedThreadId;
+    state.inFlightDetail = true;
+    try {
+      const res = await app.callServerTool({ name: 'codex_panel_data', arguments: args });
+      if (res && res.structuredContent) {
+        if (force) state.detailSig = '';
+        applyDetail(res.structuredContent);
+      }
+    } catch (_) {
+    } finally {
+      state.inFlightDetail = false;
+    }
+  }
+
+  function startPolling() {
+    if (state.timer) clearInterval(state.timer);
+    state.timer = setInterval(() => {
+      if (!state.autoRefresh || document.hidden) return;
+      fetchSnapshot();
+      if (state.selectedRunDir || state.selectedThreadId) fetchDetail(false);
+    }, 2500);
+  }
+
+  els.scopeToggleBtn.addEventListener('click', () => {
+    state.scope = state.scope === 'current' ? 'all' : 'current';
+    state.snapshotSig = '';
+    fetchSnapshot();
+  });
+
+  els.searchToggleBtn.addEventListener('click', () => {
+    const open = els.searchWrap.classList.toggle('open');
+    els.searchToggleBtn.classList.toggle('active', open);
+    if (open) els.searchInput.focus();
+  });
+
+  els.searchInput.addEventListener('input', () => {
+    state.search = els.searchInput.value || '';
+    clearTimeout(els.searchInput._t);
+    els.searchInput._t = setTimeout(fetchSnapshot, 220);
+  });
+
+  els.autoRefreshBtn.addEventListener('click', () => {
+    state.autoRefresh = !state.autoRefresh;
+    els.autoRefreshBtn.classList.toggle('active', state.autoRefresh);
+    showToast(state.autoRefresh ? '已开启 2.5s 自动刷新' : '已暂停自动刷新');
+  });
+
+  async function submitComposer() {
+    if (state.composerSending) return;
+    const run = state.detail && state.detail.run;
+    const text = (els.composerInput.value || '').trim();
+    if (!run || !run.thread_id || !text) return;
+
+    state.composerSending = true;
+    updateComposerState(state.detail);
+    try {
+      if (state.composerMode === 'agent') {
+        await app.sendMessage({
+          role: 'user',
+          content: [{
+            type: 'text',
+            text: '请在不与 Codex 桌面端抢锁的前提下，协助对子 Agent `' + run.thread_id + '`（' + run.display_title + '）传达/跟进以下介入指令：\n\n' + text,
+          }],
+        });
+        els.composerInput.value = '';
+        syncComposerHeight();
+        showToast('已转交 Antigravity 主 Agent 协调处理');
+      } else {
+        const snap = state.snapshot;
+        const res = await app.callServerTool({
+          name: 'codex_panel_send',
+          arguments: {
+            thread_id: run.thread_id,
+            run_dir: run.run_dir || '',
+            workdir: run.workdir || '',
+            prompt: text,
+            mode: state.composerMode,
+            sandbox: state.composerSandbox,
+            conversation_id: (snap && snap.active_conversation_id) || '',
+          },
+        });
+        if (res && res.isError) {
+          const msg = (res.content && res.content[0] && res.content[0].text) || '发送失败';
+          throw new Error(msg);
+        }
+        const sc = res && res.structuredContent;
+        els.composerInput.value = '';
+        syncComposerHeight();
+        if (sc && sc.detail) {
+          state.detailSig = '';
+          applyDetail(sc.detail);
+        } else if (sc && sc.run_dir) {
+          state.selectedRunDir = sc.run_dir;
+          state.readRuns.add(sc.run_dir);
+        }
+        const delivery = sc && sc.delivery;
+        if (delivery === 'codex_queue') {
+          showToast('已安全写入 Codex 队列（未抢锁）');
+        } else if (delivery === 'dispatch_queue') {
+          showToast('当前子 Agent 执行中，已加入排班队列等待接力');
+        } else {
+          showToast('已派发 Codex 子 Agent 继续执行');
+        }
+        els.chatScroll.scrollTop = els.chatScroll.scrollHeight;
+        state.snapshotSig = '';
+        fetchSnapshot();
+        fetchDetail(true);
+      }
+    } catch (err) {
+      showToast('发送失败: ' + (err && err.message ? err.message : String(err)));
+    } finally {
+      state.composerSending = false;
+      updateComposerState(state.detail);
+    }
+  }
+
+  els.composerInput.addEventListener('input', () => {
+    syncComposerHeight();
+    updateComposerState(state.detail);
+  });
+
+  els.composerInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      submitComposer();
+    }
+  });
+
+  els.composerModeSelect.addEventListener('change', () => {
+    state.composerMode = els.composerModeSelect.value || 'auto';
+    updateComposerState(state.detail);
+  });
+
+  els.composerSandboxBtn.addEventListener('click', () => {
+    state._userSandboxChoice = true;
+    state.composerSandbox = state.composerSandbox === 'read-only' ? 'workspace-write' : 'read-only';
+    updateComposerState(state.detail);
+  });
+
+  els.composerSendBtn.addEventListener('click', submitComposer);
+
+  els.mobileBackBtn.addEventListener('click', () => {
+    els.root.setAttribute('data-narrow-view', 'list');
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.autoRefresh) {
+      fetchSnapshot();
+      if (state.selectedRunDir || state.selectedThreadId) fetchDetail(false);
+    }
+  });
+
+  // Register MCP Apps handlers BEFORE connect()
+  app.ontoolinput = ({ arguments: args }) => {
+    if (!args) return;
+    if (args.scope === 'all' || args.scope === 'current') state.scope = args.scope;
+    if (args.run_dir || args.thread_id) {
+      state.selectedRunDir = args.run_dir || '';
+      state.selectedThreadId = args.thread_id || '';
+      if (state.selectedRunDir) state.readRuns.add(state.selectedRunDir);
+      state.detailSig = '';
+      els.root.setAttribute('data-narrow-view', 'chat');
+    }
+  };
+  app.ontoolresult = (result) => {
+    const sc = result && result.structuredContent;
+    if (!sc) return;
+    if (sc.snapshot) {
+      if (sc.snapshot.scope) state.scope = sc.snapshot.scope;
+      applySnapshot(sc.snapshot);
+      if (sc.detail) {
+        applyDetail(sc.detail);
+      } else if (state.selectedRunDir || state.selectedThreadId) {
+        fetchDetail(false);
+      }
+    } else if (sc.runs) {
+      applySnapshot(sc);
+      if (state.selectedRunDir || state.selectedThreadId) fetchDetail(false);
+    }
+  };
+  app.onhostcontextchanged = (ctx) => applyTheme(ctx);
+  app.ontoolcancelled = () => {};
+
+  (async function boot() {
+    try {
+      await app.connect();
+      state.capabilities = app.getHostCapabilities() || {};
+      applyTheme(app.getHostContext());
+    } catch (_) {}
+    startPolling();
+    if (!state.snapshot) {
+      await fetchSnapshot();
+    }
+  })();
+})();
+</script>
+</body>
+</html>

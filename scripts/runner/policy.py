@@ -5,7 +5,10 @@ import re
 
 SERVER = 'antigravity-efficiency_codex'
 LEGACY_SERVERS = {'codex-subagent_codex', 'codex'}
-READ_TOOLS = {'codex_status', 'codex_wait', 'codex_list_threads', 'codex_doctor', 'codex_config'}
+READ_TOOLS = {
+    'codex_status', 'codex_wait', 'codex_list_threads',
+    'codex_doctor', 'codex_config', 'codex_panel', 'codex_panel_data',
+}
 DELEGATION_TOOLS = {'codex_run', 'codex_start', 'codex_cancel'}
 TOOLS = READ_TOOLS | DELEGATION_TOOLS | {'codex_task_state'}
 

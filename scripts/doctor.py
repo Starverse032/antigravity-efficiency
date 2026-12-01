@@ -8,6 +8,7 @@ import sys
 
 sys.dont_write_bytecode = True
 from runner.backends import probe_codex, resolve_runtime
+from runner.monitor import codex_home_dir, render_monitor_html
 from runner.plugin_config import load_config, redact
 from validate_plugin import inspect, print_checks, skill
 
@@ -41,6 +42,20 @@ def diagnose(frontmatter_only=False):
         add('local CLI', 'PASS', f'{probe_codex(exe)} ({exe})')
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
         add('local CLI', 'FAIL', str(exc))
+    try:
+        html = render_monitor_html(ROOT)
+        add('monitor UI app', 'PASS', f'ui://antigravity-efficiency/monitor.html ({len(html.encode("utf-8")) // 1024} KiB)')
+    except (OSError, ValueError) as exc:
+        add('monitor UI app', 'FAIL', str(exc))
+    try:
+        chome = codex_home_dir()
+        state_db = chome / 'state_5.sqlite'
+        if state_db.is_file():
+            add('Codex Desktop sync DB', 'PASS', f'{state_db} (read-only monitor ready)')
+        else:
+            add('Codex Desktop sync DB', 'INFO', f'{state_db} not found yet')
+    except (OSError, RuntimeError):
+        pass
     try:
         legacy = Path.home()/'.gemini/config/skills/codex-subagent'
         if legacy.is_dir():

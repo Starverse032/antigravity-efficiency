@@ -24,6 +24,10 @@ class PolicyTests(unittest.TestCase):
     def test_defaults_allow_with_exact_read_scope(self):
         expected = {'decision':'allow','permissionOverrides':['mcp(antigravity-efficiency_codex/codex_status)']}
         self.assertEqual(self.mcp('codex_status'),expected)
+        self.assertEqual(self.mcp('codex_panel'),
+                         {'decision':'allow','permissionOverrides':['mcp(antigravity-efficiency_codex/codex_panel)']})
+        self.assertEqual(self.mcp('codex_panel_data',action='snapshot'),
+                         {'decision':'allow','permissionOverrides':['mcp(antigravity-efficiency_codex/codex_panel_data)']})
         self.assertIn('permissionOverrides',self.mcp('codex_task_state',action='get'))
         for result in [self.mcp('codex_task_state',action='set'),self.mcp('codex_run'),
                        self.mcp('codex_cancel'),self.command('git status'),pre_tool_use([],self.config)]:
