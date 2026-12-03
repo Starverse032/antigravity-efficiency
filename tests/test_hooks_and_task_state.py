@@ -5,10 +5,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'scripts'))
-from runner.plugin_config import read_object
+from runner.plugin_config import load_config, read_object
 from runner.task_state import Tasks
 from runner.store import write_json
 
@@ -21,7 +22,7 @@ class HookStateTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.tasks = Tasks(self.root/'tasks')
-        self.config = read_object(ROOT/'config/plugin.defaults.json')['continuousExecution']
+        self.config = {**read_object(ROOT/'config/plugin.defaults.json')['continuousExecution'], 'enabled': True}
         self.payload = {'conversationId':'../中文会话','terminationReason':'NO_TOOL_CALL'}
 
     def activate(self, **fields):
@@ -58,6 +59,17 @@ class HookStateTests(unittest.TestCase):
         self.assertEqual(self.tasks.stop(self.payload,self.config,self.root),{})
         self.tasks.post(self.payload,self.root)
         self.assertEqual(self.tasks.stop(self.payload,self.config,self.root)['decision'],'continue')
+
+    def test_fresh_install_never_continues_a_preexisting_task_without_opt_in(self):
+        self.activate(pending_items=['work'])
+        path = self.root/'config.json'
+        with patch.dict(os.environ, {'CODEX_SUBAGENT_PLUGIN_CONFIG':str(path)}):
+            defaults, _ = load_config()
+            self.assertFalse(defaults['continuousExecution']['enabled'])
+            self.assertEqual(self.tasks.stop(self.payload, defaults['continuousExecution'], self.root), {})
+            write_json(path, {'continuousExecution':{'enabled':True}})
+            opted_in, _ = load_config()
+            self.assertEqual(self.tasks.stop(self.payload, opted_in['continuousExecution'], self.root)['decision'], 'continue')
 
     def test_hook_stdin_bad_payload_fails_open(self):
         command = [sys.executable,'-B',str(ROOT/'scripts/plugin_hooks.py')]

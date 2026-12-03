@@ -50,7 +50,7 @@ class EdgeTests(unittest.TestCase):
         self.env['CODEX_SUBAGENT_TEST_PROGRESS_WRITE_LOCK']='1'
         p,run,result=self.task('fixture:artifact')
         self.assertEqual(p.returncode,0,result)
-        self.assertEqual(result['verification']['status'],'passed')
+        self.assertEqual(result['verification']['status'],'not_configured')
         self.assertTrue(result['warnings'])
         self.assertFalse((run/'artifact-manifest.json').exists())
 

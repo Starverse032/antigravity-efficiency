@@ -24,13 +24,6 @@
         ]
       }
     ],
-    "SessionStart": [
-      {
-        "type": "command",
-        "command": "python ./scripts/plugin_hooks.py SessionStart",
-        "timeout": 5
-      }
-    ],
     "Stop": [
       {
         "type": "command",

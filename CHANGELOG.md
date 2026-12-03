@@ -1,5 +1,23 @@
 # 变更记录
 
+## 4.2.0-preview.3
+
+- Git 推送的执行前事件可附中文说明，区分普通更新、试算、带条件覆盖、删除和大范围同步。复杂语法回到人工核对，不改变原生权限，也不把说明当作推送结果。
+- 侧栏仅为当前明确会话展示近期推送说明；同一工具调用不重复记录。不保存原始命令、任意分支名、remote URL 或路径。宿主没有展示说明时可用本机只读解释工具。
+- 延续 preview.2 的任务回执、精确重试去重与线程写锁保护。本版本按预发布交付，实际双桌面审批体验另行验证。
+
+## 4.2.0-preview.2
+
+- A repeated explicit task ID returns the same registered run without starting another Codex preflight process.
+- New codex_receipt is a read-only lookup for a full run ID. It returns admission and status only, without paths, prompts, thread IDs, or conversation data. No new permission override is registered.
+- Direct MCP resume and the worker check for a busy or unknown native writer before starting a continuation. The existing scoped queue remains available; the plugin never modifies native lock files.
+
+## 4.2.0-preview.1（本地预览）
+
+- 采用低彩度深色工作台，宽屏分栏，窄栏在任务列表与详情间切换。
+- 当前会话不再根据焦点或历史转录猜测。运行状态与已配置检查分开呈现。
+- 不再捆绑自动加载的主 Agent 通用规则；持续执行默认关闭，保留显式配置覆盖。
+
 ## 4.1.0
 
 - 新增 **Codex Desktop 风格 Harness 监控侧边栏**（`codex_panel` / `ui://antigravity-efficiency/monitor.html`），同时支持 Antigravity 左侧边栏 **Plugins 全宽视图**（`global`）与对话右侧 **辅助面板**（`aux_pane`）。

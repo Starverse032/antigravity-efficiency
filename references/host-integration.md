@@ -6,7 +6,11 @@
 
 通过 GitHub 安装时，如果发布仓库根目录本身就是 v4 插件目录，可将 GitHub 仓库 URL 传给 `agy plugin install`。如果根目录外还有一层项目目录，先下载或克隆发布版本，进入含 `plugin.json` 的目录后按本地方式安装。操作方式见 [官方插件指南](https://antigravity.google/docs/plugins?tab=cli)。
 
-其他宿主可保留完整源码目录，调用 `scripts/codex_run.py`，并让宿主指向 `skills/codex-subagent/SKILL.md`。复制嵌套 Skill 时还需要保留或明确指出 runner 所在路径。主 Agent 规则位于 `rules/AGENTS.md`；Antigravity 插件启用后自动加载。
+其他宿主可保留完整源码目录，调用 `scripts/codex_run.py`，并让宿主指向 `skills/codex-subagent/SKILL.md`。复制嵌套 Skill 时还需要保留或明确指出 runner 所在路径。[协作指南](agent-collaboration-guide.md) 只供手动阅读，不作为插件规则加载。
+
+## 从 4.1.x 升级到本地预览
+
+等旧任务结束后备份旧插件目录，卸载旧包，再从独立目录安装预览。不要把 ZIP 直接覆盖到旧目录，单纯覆盖可能残留原先自动加载的 `rules/AGENTS.md`；不清理你自己的项目规则或共享运行数据。未明确配置持续执行的用户升级后不再续跑；用户配置已经明确写了 `continuousExecution.enabled: true` 或 `false` 的，仍按原值执行。回退时重装已备份的旧版本；检查是否希望恢复旧版默认续跑。
 
 ## 从 v2 或 v3 升级
 

@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antigravity-efficiency",
   "displayName": "Antigravity Efficiency",
-  "version": "4.1.0",
-  "description": "面向 Google Antigravity 桌面客户端的多 Agent 协作与执行增强插件：提供标准库 Codex MCP 服务、确定性审批辅助、轻量任务持续执行控制与主 Agent 协作规则。",
+  "version": "4.2.0-preview.3",
+  "description": "面向 Google Antigravity 桌面客户端的多 Agent 协作与执行增强插件：提供本地 Codex MCP 委派、任务观察侧栏及运行验收回执；持续执行为手动选项。",
   "author": {
     "name": "Starverse032",
     "url": "https://github.com/Starverse032"

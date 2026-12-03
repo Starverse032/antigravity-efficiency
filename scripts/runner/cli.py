@@ -13,12 +13,12 @@ import time
 import threading
 import traceback
 import uuid
-from .backends import backend_main, cli_command, resolve_runtime, probe_codex
-from .dispatch import (Ticket, abandon_task, list_threads, preflight, project_record,
-                       prune_runs, reserve_task, state_dir)
-from .monitor import link_submitted_run
+from .backends import backend_main, cli_command, inspect_sdk_turn, resolve_runtime, probe_codex
+from .dispatch import (SDK_TERMINAL_TURNS, Ticket, abandon_task, list_threads, preflight, project_record,
+                       prune_runs, reconciliation_state, release_reconciliation, reserve_task, lookup_task, state_dir)
+from .monitor import codex_home_dir, link_submitted_run, writer_lock_status
 from .processes import OwnedProcess, launch_flags, process_birth, owned_tree_stopped
-from .store import EXIT, TERMINAL, initial_result, read_json, write_json, plain_directory
+from .store import EXIT, TERMINAL, initial_result, owned_file, read_json, write_json, plain_directory
 from .verify import RESPONSE_SCHEMA, verifier_main
 from .evidence import snapshot, collect_changes
 
@@ -26,10 +26,14 @@ ROOT = Path(__file__).resolve().parents[2]
 ENTRY = ROOT/'scripts/codex_run.py'
 EFFORT_BUDGET = {'low': 300, 'medium': 900, 'high': 1800, 'xhigh': 2700, 'max': 3600}
 
+
+class WorkerNotStarted(OSError):
+    """The supervisor definitely did not start."""
+
 def parser():
     p=argparse.ArgumentParser(description='Run or supervise one local Codex task.',allow_abbrev=False)
-    p.add_argument('action',nargs='?',default='run',choices=['run','start','wait','status','result','cancel','list-threads','prune','resume','project','_worker','_backend','_verify'])
-    p.add_argument('target',nargs='?',help='Run directory for status/result/cancel/resume')
+    p.add_argument('action',nargs='?',default='run',choices=['run','start','wait','status','result','cancel','list-threads','prune','resume','reconcile','project','_worker','_backend','_verify','_read_turn'])
+    p.add_argument('target',nargs='?',help='Run directory for status/result/cancel/resume/reconcile')
     task=p.add_mutually_exclusive_group()
     task.add_argument('--task')
     task.add_argument('--task-file')
@@ -265,15 +269,31 @@ def prepare(args, *, inline_spec=None):
 
 def start(req,prompt,schema):
     run=Path(req['run_dir'])
-    run.mkdir(parents=True,exist_ok=False)
-    (run/'artifacts').mkdir()
-    write_json(run/'request.json',req)
-    write_json(run/'response-schema.json',schema)
-    (run/'prompt.md').write_bytes(prompt.encode('utf-8'))
-    write_json(run/'result.json',initial_result(req))
-    with (run/'supervisor.log').open('ab') as log:
-        proc=subprocess.Popen([sys.executable,'-B',str(ENTRY),'_worker',str(run)],stdin=subprocess.PIPE,
-                              stdout=log,stderr=log,cwd=req['workdir'],**launch_flags(True))
+    try:
+        run.mkdir(parents=True,exist_ok=False)
+        (run/'artifacts').mkdir()
+        write_json(run/'request.json',req)
+        write_json(run/'response-schema.json',schema)
+        (run/'prompt.md').write_bytes(prompt.encode('utf-8'))
+        write_json(run/'result.json',initial_result(req))
+        log=(run/'supervisor.log').open('ab')
+    except OSError as exc:
+        raise WorkerNotStarted(f'could not prepare supervisor launch: {exc}') from exc
+    with log:
+        try:
+            proc=subprocess.Popen([sys.executable,'-B',str(ENTRY),'_worker',str(run)],stdin=subprocess.PIPE,
+                                  stdout=log,stderr=log,cwd=req['workdir'],**launch_flags(True))
+        except OSError as exc:
+            # Popen itself failed. Do not use this path for errors after a worker was created.
+            failed=initial_result(req)
+            message=f'could not start supervisor: {exc}'
+            failed.update(status='internal_error',exit_code=EXIT['internal_error'],
+                          execution={'status':'internal_error'},errors=[message])
+            try:
+                write_json(run/'result.json',failed)
+            except OSError as write_error:
+                raise WorkerNotStarted(f'{message}; could not save failure receipt: {write_error}') from write_error
+            return None
     queued=initial_result(req)
     queued.update(worker_pid=proc.pid,worker_birth=process_birth(proc.pid))
     write_json(run/'result.json',queued)
@@ -301,16 +321,19 @@ def fingerprint(req, prompt, schema):
 
 
 def submit(req, prompt, schema, *, reap_background=False, conversation_id=''):
-    try:
-        probe_codex(req['codex_path'],req['workdir'])
-    except (ValueError,OSError,subprocess.SubprocessError) as exc:
-        raise ValueError(f'[FAIL] Codex CLI preflight: {exc}. Run scripts/doctor.py or select a valid --codex-path.') from exc
-    try:
-        preflight(Path(req['state_dir']))
-    except (OSError,sqlite3.Error) as exc:
-        raise ValueError(f'[FAIL] shared dispatcher is not writable at {req["state_dir"]}: {exc}. '
-                         'Choose one host-authorized shared --state-dir for all callers.') from exc
-    existing=reserve_task(req,fingerprint(req,prompt,schema))
+    identity = fingerprint(req, prompt, schema)
+    existing = lookup_task(req, identity)
+    if not existing:
+        try:
+            probe_codex(req['codex_path'],req['workdir'])
+        except (ValueError,OSError,subprocess.SubprocessError) as exc:
+            raise ValueError(f'[FAIL] Codex CLI preflight: {exc}. Run scripts/doctor.py or select a valid --codex-path.') from exc
+        try:
+            preflight(Path(req['state_dir']))
+        except (OSError,sqlite3.Error) as exc:
+            raise ValueError(f'[FAIL] shared dispatcher is not writable at {req["state_dir"]}: {exc}. '
+                             'Choose one host-authorized shared --state-dir for all callers.') from exc
+        existing = reserve_task(req, identity)
     run=Path(existing or req['run_dir'])
     if not existing:
         if run.exists():
@@ -318,13 +341,16 @@ def submit(req, prompt, schema, *, reap_background=False, conversation_id=''):
             raise ValueError('run-dir already exists; choose a new directory (old runs are immutable)')
         try:
             process=start(req,prompt,schema)
-            if reap_background:
+            if process is not None and reap_background:
                 threading.Thread(target=process.wait,daemon=True).start()
-        except OSError:
-            # A request file alone cannot prove a worker was never launched.
-            if not (run/'result.json').exists():
-                abandon_task(req)
+        except WorkerNotStarted:
+            abandon_task(req)
             raise
+        # Other errors may have occurred after the worker had started. A missing
+        # receipt is not enough to abandon a reservation after Popen returned.
+        if process is None:
+            abandon_task(req)
+            return run,False
     try:
         link_submitted_run(Path(req['state_dir']), {**req, 'run_dir': str(run)}, prompt,
                            explicit_conversation_id=conversation_id)
@@ -438,6 +464,13 @@ def supervise(run,plan):
             req['reused_from']=saved['run_dir']
         if saved or req.get('project'):
             write_json(run/'request.json',req)
+        # Recheck as late as possible, including automatically reused lane threads.
+        # Codex still owns the final atomic lock; we never modify or remove it.
+        if req.get('resume') and writer_lock_status(codex_home_dir(), req['resume']) not in {'idle', 'unlocked'}:
+            result.update(status='thread_busy', thread_id=req['resume'],
+                          execution={'status':'thread_busy'})
+            result['errors'].append('Codex writer lock is busy or unknown; no resume was started. Use the scoped panel queue or Codex Desktop.')
+            return
         before=snapshot(Path(req['workdir']),run)
         plan['deadline']=time.monotonic()+req['timeout_s']
         result['status']='running'
@@ -489,7 +522,7 @@ def supervise(run,plan):
                 result['final_message']=verification['agent_output']['summary']
             if reason:
                 result['status']=reason
-            elif verification['status']=='passed':
+            elif verification['status'] in {'passed','not_configured'}:
                 result['status']='ok'
             elif req['gen_image'] and not result['images']:
                 result['status']='image_missing'
@@ -570,6 +603,8 @@ def receipt(result):
                                  ('status','checks','required_files') if key in verification}
     if result.get('pending_reconciliation'):
         compact['pending_reconciliation']=True
+    if result.get('reconciliation'):
+        compact['reconciliation']=result['reconciliation']
     return compact
 
 
@@ -614,6 +649,85 @@ def cancel_run(run):
     write_json(run/'cancel.request',{'run_id':result['run_id']})
     return {'status':'cancel_requested','run_dir':str(run),'run_id':result['run_id']}
 
+def read_reconciliation_turn(thread_id, turn_id, *, codex_path=''):
+    """Put a hard bound on starting, querying and closing the optional SDK."""
+    if importlib.util.find_spec('openai_codex') is None:
+        raise ValueError('could not confirm SDK turn: install the optional Codex SDK; reservation kept')
+    executable=resolve_runtime(codex_path,ROOT/'config/runtime.local.json')
+    child=OwnedProcess([sys.executable,'-B',str(ENTRY),'_read_turn'],cwd=ROOT,
+                       stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    try:
+        payload=json.dumps({'executable':str(executable),'thread_id':thread_id,'turn_id':turn_id}).encode('utf-8')
+        try:
+            stdout,_=child.proc.communicate(input=payload,timeout=12)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError('could not confirm SDK turn within 12 seconds; reservation kept') from exc
+        if child.proc.returncode:
+            raise ValueError('could not confirm SDK turn via local thread/read; reservation kept')
+        result=json.loads(stdout)
+        return result if isinstance(result,str) else None
+    finally:
+        child.close()
+
+
+def _legacy_turn_matches(run,thread_id,turn_id):
+    """A v3 hold made by an older runner did not pin the turn in SQLite."""
+    matched=False
+    for name in ('backend-result.json','backend-progress.json'):
+        try:
+            evidence=read_json(owned_file(run/name,run))
+        except (ValueError,OSError):
+            continue
+        if isinstance(evidence,dict) and evidence.get('thread_id') and evidence.get('turn_id'):
+            if evidence['thread_id'] != thread_id or evidence['turn_id'] != turn_id:
+                return False
+            matched=True
+    return matched
+
+
+def reconcile_run(run,shared,*,codex_path=''):
+    run=plain_directory(run)
+    record_file=owned_file(run/'result.json',run)
+    result=read_json(record_file)
+    if not isinstance(result,dict):
+        raise ValueError('not a valid run receipt')
+    request=result.get('request')
+    execution=result.get('execution')
+    if (not isinstance(request,dict) or not isinstance(execution,dict)
+            or not isinstance(result.get('run_id'),str) or not result['run_id']
+            or request.get('run_id') != result['run_id'] or request.get('backend') != 'sdk'
+            or request.get('run_dir') != str(run) or result.get('run_dir') != str(run)
+            or request.get('state_dir') != str(shared) or result.get('status') not in TERMINAL
+            or execution.get('status') != 'status_unknown'):
+        raise ValueError('this is not a terminal SDK run awaiting reconciliation in the selected state directory')
+    thread_id,turn_id=(result.get(key) for key in ('thread_id','turn_id'))
+    if not all(isinstance(v,str) and v.strip() == v and 0 < len(v) <= 256 and not any(ord(c)<32 for c in v)
+               for v in (thread_id,turn_id)):
+        raise ValueError('a recorded SDK thread and turn ID are both required; reservation kept')
+    run_id=result['run_id']
+    ticket,proof=reconciliation_state(shared,run,run_id,thread_id,turn_id)
+    if proof is None:
+        if not result.get('pending_reconciliation') or ticket is None:
+            raise ValueError('no matching pending reconciliation ticket')
+        if not ticket['turn_bound'] and not _legacy_turn_matches(run,thread_id,turn_id):
+            raise ValueError('legacy hold has no matching SDK backend evidence; reservation kept')
+        status=read_reconciliation_turn(thread_id,turn_id,codex_path=codex_path)
+        if status not in SDK_TERMINAL_TURNS:
+            raise ValueError('could not confirm a terminal state for the recorded SDK turn; reservation kept')
+        proof=release_reconciliation(shared,run,ticket,thread_id,turn_id,status)
+    # The release and proof are atomic in SQLite. The original outcome stays unchanged;
+    # if the receipt cannot be refreshed now, rerunning reconcile can restore the annotation.
+    refreshed=True
+    if result.get('pending_reconciliation') is not False or result.get('reconciliation') != proof:
+        try:
+            owned_file(record_file,run)
+            write_json(record_file,{**result,'pending_reconciliation':False,'reconciliation':proof})
+        except (OSError,ValueError):
+            refreshed=False
+    return {'status':'reconciled','run_status':result['status'],'run_dir':str(run),'run_id':run_id,
+            'pending_reconciliation':False,'receipt_refreshed':refreshed,**proof}
+
+
 def main(argv=None):
     for stream in (sys.stdout,sys.stderr):
         try:
@@ -622,6 +736,13 @@ def main(argv=None):
             pass
     args=parser().parse_args(argv)
     try:
+        if args.action=='_read_turn':
+            try:
+                query=json.loads(sys.stdin.buffer.read().decode('utf-8'))
+                output(inspect_sdk_turn(query['executable'],ROOT,query['thread_id'],query['turn_id']))
+                return 0
+            except Exception:
+                return 2
         if args.action in {'_backend','_worker','_verify'}:
             plan=json.loads(sys.stdin.buffer.read().decode('utf-8'))
             run=Path(args.target).absolute()
@@ -642,11 +763,16 @@ def main(argv=None):
                 output(cancel_run(run))
                 return 0
             if args.action=='status':
-                result={k:result.get(k) for k in ('run_id','run_dir','status','thread_id','duration_s','execution','worker_alive','progress','pending_reconciliation')}
+                result={k:result.get(k) for k in ('run_id','run_dir','status','thread_id','duration_s','execution','worker_alive','progress','pending_reconciliation','reconciliation')}
                 result['execution']={'status':result['execution'].get('status')}
             print(json.dumps(result,ensure_ascii=False,indent=2))
             return 0
         shared=absolute(args.state_dir) if args.state_dir else state_dir()
+        if args.action=='reconcile':
+            if not args.target:
+                raise ValueError('reconcile requires a run directory')
+            output(reconcile_run(absolute(args.target),shared,codex_path=args.codex_path or ''))
+            return 0
         if args.action=='list-threads':
             if not 1<=args.limit<=1000:
                 raise ValueError('--limit must be between 1 and 1000')

@@ -29,7 +29,7 @@
     ]
   },
   "continuousExecution": {
-    "enabled": true,
+    "enabled": false,
     "maxContinuations": 3,
     "maxDurationMinutes": 45,
     "maxConsecutiveFailures": 3

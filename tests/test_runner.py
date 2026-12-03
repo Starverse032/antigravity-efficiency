@@ -101,7 +101,7 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(p.returncode,0,result)
         self.assertEqual(result['status'],'ok')
         self.assertEqual(result['execution']['status'],'completed')
-        self.assertEqual(result['verification']['status'],'passed')
+        self.assertEqual(result['verification']['status'],'not_configured')
         self.assertEqual(result['final_message'],'FIXTURE_OK')
         self.assertFalse((run/'artifact-manifest.json').exists())
     def test_empty_and_failed_turns_fail(self):

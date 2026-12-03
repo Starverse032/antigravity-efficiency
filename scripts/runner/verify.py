@@ -234,7 +234,7 @@ def verifier_main(run: Path,plan: dict):
                     'completed_tool_count':execution.get('completed_tool_count',0),'warnings':[]}
     try:
         owned_artifact_root(run)
-        progress(run,progress_state,'verifying','running caller acceptance commands')
+        progress(run,progress_state,'verifying','checking caller acceptance criteria')
         checks,files,errors=run_checks(req,run,plan['deadline'])
         if (run/'cancel.request').exists() or time.monotonic()>=plan['deadline']:
             verification=failed_verification('verification stopped before final artifact checks')
@@ -242,7 +242,8 @@ def verifier_main(run: Path,plan: dict):
             progress(run,progress_state,'verifying','validating final artifacts')
             verification=verify_artifacts(req,execution,run,schema=plan['schema'])
         else:
-            verification={'status':'passed','errors':[],'warnings':[],'artifacts':[],
+            status = 'passed' if req['checks'] or req['required_files'] else 'not_configured'
+            verification={'status':status,'errors':[],'warnings':[],'artifacts':[],
                           'images':[],'agent_output':None}
         verification['checks']=checks
         verification['required_files']=files

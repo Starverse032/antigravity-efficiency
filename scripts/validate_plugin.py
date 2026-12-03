@@ -130,12 +130,10 @@ def skill(root, name='codex-subagent', version=None):
            'skill metadata version must match the manifest')
 
 
-def rule(root):
+def manual_guide(root):
     path = root/'rules/AGENTS.md'
-    if path.is_file():
-        data = local_file(root, 'rules/AGENTS.md').read_bytes()
-        demand(len(data) <= 24000, 'rule exceeds 24000 bytes')
-        demand(not re.match(r'\A\s*---(?:\r?\n|$)', data.decode('utf-8-sig')), 'always-on rule cannot have YAML frontmatter')
+    demand(not path.exists() and not path.is_symlink(), 'bundled always-on rule is not part of this release')
+    local_file(root, 'references/agent-collaboration-guide.md')
 
 
 def hooks(root, name='antigravity-efficiency'):
@@ -208,9 +206,9 @@ def handshake(root, script):
     tools = messages[1].get('result', {}).get('tools', [])
     expected = {'codex_run','codex_start','codex_wait','codex_status','codex_cancel',
                 'codex_list_threads','codex_doctor','codex_task_state','codex_config',
-                'codex_panel','codex_panel_data','codex_panel_send'}
+                'codex_panel','codex_panel_data','codex_panel_send','codex_receipt'}
     demand(len(tools) == len(expected) and {tool['name'] for tool in tools} == expected,
-           'MCP server must expose the twelve expected tools')
+           'MCP server must expose the thirteen expected tools')
     by_name = {tool['name']: tool for tool in tools}
     panel_meta = by_name['codex_panel'].get('_meta', {})
     demand(panel_meta.get('ui', {}).get('resourceUri') == 'ui://antigravity-efficiency/monitor.html',
@@ -252,11 +250,11 @@ def inspect(root, probe=True):
     if (root/'SKILL.md').exists():
         report.append({'name':'SKILL.md','status':'WARN','detail':'legacy root Skill is ignored by Antigravity'})
     check('skills/codex-subagent/SKILL.md', lambda: skill(root,'codex-subagent',version))
-    check('rules/AGENTS.md', lambda: rule(root))
+    check('manual collaboration guide (no bundled always-on rule)', lambda: manual_guide(root))
     check('hooks.json', lambda: hooks(root, name))
     script = check('mcp_config.json', lambda: mcp(root))
     if probe and script:
-        python = check('MCP initialize + tools/list + UI app (12 tools)', lambda: handshake(root,script))
+        python = check('MCP initialize + tools/list + UI app (13 tools)', lambda: handshake(root,script))
         if python:
             report[-1]['detail'] = f'Python: {python}'
     return report

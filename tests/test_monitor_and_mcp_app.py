@@ -1,3 +1,4 @@
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'scripts'))
@@ -18,10 +20,11 @@ from runner.monitor import (
     extract_single_line_title,
     link_submitted_run,
     read_session_detail,
+    record_hook_pre_tool_use,
     render_monitor_html,
 )
 from runner.processes import process_birth
-from runner.store import write_json
+from runner.store import read_json, write_json
 
 
 def build_fake_codex_home(base: Path) -> tuple[Path, str, str]:
@@ -181,17 +184,166 @@ class MonitorAndMcpAppTests(unittest.TestCase):
             json.dumps({'type': 'item.started', 'item': {'id': 'cmd_live', 'type': 'command_execution', 'command': 'python -m unittest'}}),
         ]) + '\n', encoding='utf-8')
 
-        link_submitted_run(self.state_dir, {'run_dir': str(self.run_conv_a), 'run_id': 'aaaa1234', 'workdir': str(self.base / 'repo'), 'created_at': time.time() - 120}, 'a', explicit_conversation_id='conv-A')
-        link_submitted_run(self.state_dir, {'run_dir': str(self.run_live), 'run_id': 'cccc1234', 'workdir': str(self.base / 'repo'), 'created_at': time.time() - 5}, 'c', explicit_conversation_id='conv-A')
-        link_submitted_run(self.state_dir, {'run_dir': str(self.run_conv_b), 'run_id': 'bbbb1234', 'workdir': str(self.base / 'repo'), 'created_at': time.time() - 60}, 'b', explicit_conversation_id='conv-B')
+        for run, owner in ((self.run_conv_a, 'conv-A'), (self.run_live, 'conv-A'), (self.run_conv_b, 'conv-B')):
+            link_submitted_run(self.state_dir, read_json(run / 'request.json'), '', explicit_conversation_id=owner)
+
+    def panel_call(self, fields, tool='codex_panel_data'):
+        with patch.dict(os.environ, {
+            'CODEX_HOME': str(self.codex_home),
+            'CODEX_SUBAGENT_STATE_DIR': str(self.state_dir),
+            'CODEX_SUBAGENT_PLUGIN_CONFIG': str(self.base / 'absent.json'),
+        }):
+            return Service().call({'name': tool, 'arguments': fields}, VERSIONS[-1])
+
+    def refresh_result(self, run, **updates):
+        result = read_json(run / 'result.json')
+        write_json(run / 'result.json', {**result, **updates})
+        return result['run_id']
+
+    def test_p0_unbound_view_does_not_consult_recent_hook_or_private_history(self):
+        record_hook_pre_tool_use(self.state_dir, self.make_dispatch('conv-B'))
+        with patch('runner.monitor._parse_rollout_history') as history, \
+             patch('runner.monitor.safe_read_text') as read_payload:
+            snap = self.panel_call({'action': 'snapshot'})['structuredContent']
+        self.assertEqual(snap['active_conversation_id'], '')
+        self.assertEqual(snap['active_conversation_source'], 'none')
+        self.assertEqual(snap['runs'], [])
+        self.assertEqual(snap['review']['binding'], 'unbound')
+        self.assertEqual(snap['review']['runs'], [])
+        history.assert_not_called()
+        read_payload.assert_not_called()
+
+    def test_p0_same_codex_thread_does_not_merge_other_conversations(self):
+        self.refresh_result(self.run_conv_b, thread_id=self.sub_thread,
+                            final_message='Private conversation B answer', status='running',
+                            worker_pid=os.getpid(), worker_birth=process_birth(os.getpid()))
+        self.refresh_result(self.run_live, status='ok')
+        (self.run_conv_b / 'prompt.md').write_text('Private conversation B request', encoding='utf-8')
+        snap = self.panel_call({'action': 'snapshot', 'conversation_id': 'conv-A'})['structuredContent']
+        self.assertEqual(snap['review']['binding'], 'bound')
+        self.assertEqual(len(snap['runs']), 1)
+        self.assertEqual(snap['runs'][0]['run_count'], 2)
+        self.assertNotIn('Private conversation B', json.dumps(snap))
+        self.assertNotIn(str(self.run_conv_b), json.dumps(snap))
+        detail = self.panel_call({'action': 'detail', 'conversation_id': 'conv-A',
+                                  'run_dir': str(self.run_conv_a), 'thread_id': self.sub_thread})['structuredContent']
+        self.assertEqual(Path(detail['run']['run_dir']), self.run_conv_a)
+        self.assertNotIn('Private conversation B', json.dumps(detail))
+        self.assertNotIn(str(self.run_conv_b), json.dumps(detail))
+
+    def test_p0_detail_rejects_unbound_cross_conversation_or_mismatched_selectors(self):
+        base = {'action': 'detail', 'run_dir': str(self.run_conv_a), 'thread_id': self.sub_thread}
+        for fields in (base, {**base, 'conversation_id': 'conv-B'},
+                       {**base, 'conversation_id': 'conv-A', 'thread_id': self.unrelated_thread},
+                       {**base, 'scope': 'all', 'workdir': str(self.base / 'unrelated')}):
+            with self.subTest(fields=fields):
+                result = self.panel_call(fields)
+                self.assertTrue(result['isError'])
+                self.assertNotIn('第一轮已完成修复', json.dumps(result, ensure_ascii=False))
+        detail = self.panel_call({**base, 'scope': 'all'})['structuredContent']
+        self.assertEqual(Path(detail['run']['run_dir']), self.run_conv_a)
+
+    def test_p0_review_maps_only_exact_run_receipts_and_not_model_text(self):
+        first_id = self.refresh_result(self.run_conv_a, status='verification_failed',
+            execution={'status': 'completed'}, pending_reconciliation=True,
+            verification={'status': 'failed', 'checks': [{'status': 'failed', 'exit_code': 3},
+                          {'status': 'not_run'}], 'errors': ['private verifier output']},
+            final_message='private answer', changed_files=['src/a.py'])
+        later_id = self.refresh_result(self.run_live, status='ok', execution={'status': 'completed'},
+                                       verification={'status': 'not_configured'})
+        snap = self.panel_call({'action': 'snapshot', 'conversation_id': 'conv-A'})['structuredContent']
+        self.assertEqual(snap['review']['schema_version'], 1)
+        evidence = {row['run_id']: row for row in snap['review']['runs']}
+        self.assertEqual(set(evidence), {first_id, later_id})
+        self.assertEqual(evidence[first_id]['execution_status'], 'completed')
+        self.assertEqual(evidence[first_id]['verification_status'], 'failed')
+        self.assertEqual(evidence[first_id]['checks'], {'passed': 0, 'failed': 1, 'not_run': 1})
+        self.assertTrue(evidence[first_id]['pending_reconciliation'])
+        self.assertEqual(evidence[later_id]['verification_status'], 'not_configured')
+        self.assertNotIn('private', json.dumps(snap['review']))
+        detail = self.panel_call({'action': 'detail', 'conversation_id': 'conv-A',
+                                  'run_dir': str(self.run_conv_a), 'thread_id': self.sub_thread})['structuredContent']
+        self.assertEqual(detail['review']['runs'], [evidence[first_id]])
+
+    def test_p0_read_queries_do_not_write_state_or_claim_request_only_owner(self):
+        run, req = self.make_pending_run('local-without-owner')
+        write_json(run / 'request.json', {**req, 'conversation_id': 'conv-A'})
+        state = lambda: {str(p.relative_to(self.state_dir)): p.read_bytes()
+                         for p in self.state_dir.rglob('*') if p.is_file()}
+        before = state()
+        for scope in ('current', 'all'):
+            snap = self.panel_call({'action': 'snapshot', 'scope': scope,
+                                    'conversation_id': 'conv-A'})['structuredContent']
+            rows = [r for r in snap['runs'] if r['run_dir'] == str(run)]
+            if scope == 'current':
+                self.assertEqual(rows, [])
+            else:
+                self.assertEqual(rows[0]['conversation_id'], '')
+        self.assertEqual(state(), before)
+
+    def test_p0_followup_rejects_unbound_or_conflicting_target_before_any_write(self):
+        source = Service()
+        target = {'scope': 'current', 'conversation_id': 'conv-A', 'run_dir': str(self.run_conv_a),
+                  'thread_id': self.sub_thread, 'workdir': str(self.base / 'repo'), 'prompt': 'continue'}
+        defaults = {'defaultSandbox': 'workspace-write'}
+        with patch('mcp_server.codex_home_dir', return_value=self.codex_home), \
+             patch('mcp_server.writer_lock_status', return_value='locked'), \
+             patch('mcp_server.queue_codex_message') as queue, patch.object(source, 'submit') as submit:
+            for fields in ({**target, 'conversation_id': ''},
+                           {**target, 'conversation_id': 'conv-B'},
+                           {**target, 'thread_id': self.unrelated_thread},
+                           {**target, 'workdir': str(self.base)}):
+                with self.subTest(fields=fields), self.assertRaises(ValueError):
+                    source.panel_send(fields, defaults, self.state_dir)
+            self.refresh_result(self.run_conv_b, thread_id=self.sub_thread)
+            with self.assertRaisesRegex(ValueError, 'multiple panel scopes'):
+                source.panel_send(target, defaults, self.state_dir)
+            queue.assert_not_called()
+            submit.assert_not_called()
+
+    def test_p0_launch_is_current_summary_only(self):
+        args = {'conversation_id': 'conv-A', 'run_dir': str(self.run_conv_a), 'thread_id': self.sub_thread}
+        with patch('mcp_server.read_session_detail') as private_detail:
+            self.assertTrue(self.panel_call({**args, 'scope': 'all'}, 'codex_panel')['isError'])
+            content = self.panel_call(args, 'codex_panel')['structuredContent']
+            self.assertEqual(content['snapshot']['review']['binding'], 'bound')
+            self.assertIsNone(content['detail'])
+            private_detail.assert_not_called()
+
+    def test_p0_queue_preserves_scope_and_refuses_desktop_network_expansion(self):
+        path = self.run_conv_a / 'request.json'
+        write_json(path, {**read_json(path), 'sandbox': 'read-only'})
+        target = {
+            'scope': 'all', 'run_dir': str(self.run_conv_a), 'thread_id': self.sub_thread,
+            'mode': 'queue', 'sandbox': 'read-only', 'prompt': 'follow-up',
+        }
+        with closing(sqlite3.connect(self.codex_home / 'state_5.sqlite')) as db, db:
+            db.execute('UPDATE threads SET sandbox_policy=? WHERE id=?',
+                       (json.dumps({'type': 'read-only', 'network_access': True}), self.sub_thread))
+        with patch('mcp_server.queue_codex_message', return_value={'ok': True}) as queue:
+            self.assertTrue(self.panel_call(target, 'codex_panel_send')['isError'])
+            self.assertTrue(self.panel_call({**target, 'sandbox': 'workspace-write'}, 'codex_panel_send')['isError'])
+            queue.assert_not_called()
+            with closing(sqlite3.connect(self.codex_home / 'state_5.sqlite')) as db, db:
+                db.execute('UPDATE threads SET sandbox_policy=? WHERE id=?',
+                           (json.dumps({'type': 'read-only'}), self.sub_thread))
+            self.assertFalse(self.panel_call(target, 'codex_panel_send')['isError'])
+            queue.assert_called_once()
+            self.assertEqual(queue.call_args.args[1], self.sub_thread)
+
+    def test_p0_idempotent_retry_cannot_bind_a_different_run_id(self):
+        record_hook_pre_tool_use(self.state_dir, self.make_dispatch('conv-A', task_id='reused-job'))
+        _, existing = self.make_pending_run('original-identity', task_id='reused-job')
+        self.assertEqual(link_submitted_run(self.state_dir, {**existing, 'run_id': 'new-candidate'}, 'same prompt'), '')
+        self.assertEqual(link_submitted_run(self.state_dir, existing, 'same prompt'), 'conv-A')
 
     def test_current_scope_vs_manual_all_excludes_unrelated_desktop_sessions(self):
         snap_a = collect_monitor_snapshot(self.state_dir, codex_home=self.codex_home, scope='current', conversation_id='conv-A')
         self.assertEqual(snap_a['scope'], 'current')
         # Two runs on the same Codex thread collapse into ONE sidebar session (Codex Desktop: 1 row = 1 thread)
         self.assertEqual(snap_a['counts']['current_subagents'], 1)
-        self.assertEqual(snap_a['counts']['all_subagents'], 2)
-        self.assertEqual([r['run_dir'] for r in snap_a['runs']], [str(self.run_live)])
+        self.assertEqual(snap_a['counts']['all_subagents'], 0)
+        self.assertEqual([Path(r['run_dir']) for r in snap_a['runs']], [self.run_live])
         self.assertEqual(snap_a['runs'][0]['run_count'], 2)
         self.assertTrue(snap_a['runs'][0]['active'])
         # Unrelated Codex Desktop thread must NEVER enter the subagent list even in scope='all'
@@ -225,7 +377,7 @@ class MonitorAndMcpAppTests(unittest.TestCase):
         qdb.commit()
         qdb.close()
 
-        detail = read_session_detail(self.state_dir, codex_home=self.codex_home, thread_id=self.sub_thread)
+        detail = read_session_detail(self.state_dir, codex_home=self.codex_home, scope='all', thread_id=self.sub_thread)
         prompts = [t['user_prompt'] for t in detail['turns']]
         self.assertEqual(len(detail['turns']), 3)
         self.assertEqual(prompts[-1], '桌面端追问：下一步做什么')
@@ -235,7 +387,8 @@ class MonitorAndMcpAppTests(unittest.TestCase):
         self.assertEqual(detail['run']['queued_count'], 1)
 
     def test_harness_turns_hide_completed_reasoning_and_preserve_live_reasoning(self):
-        detail = read_session_detail(self.state_dir, codex_home=self.codex_home, thread_id=self.sub_thread)
+        detail = read_session_detail(self.state_dir, codex_home=self.codex_home,
+                                     conversation_id='conv-A', thread_id=self.sub_thread)
         self.assertEqual(len(detail['turns']), 2)
         t1, t2 = detail['turns']
         # Turn 1 is completed: reasoning hidden, prompt cleaned of scaffolding, secrets redacted
@@ -254,11 +407,11 @@ class MonitorAndMcpAppTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_session_detail(self.state_dir, codex_home=self.codex_home, run_dir=str(self.base))
 
-    def test_hook_pre_post_and_session_start_bind_conversation_automatically(self):
+    def test_pre_hook_binds_exact_dispatch_without_inferring_view(self):
         os.environ['CODEX_SUBAGENT_STATE_DIR'] = str(self.state_dir)
         os.environ['CODEX_SUBAGENT_PLUGIN_CONFIG'] = str(self.base / 'absent.json')
         try:
-            hook_handle('SessionStart', {'conversationId': 'conv-hook', 'lastUserInput': '请用 Codex 重构', 'cwd': str(self.base / 'repo')})
+            hook_handle('SessionStart', {'conversationId': 'unrelated-chat', 'cwd': str(self.base / 'repo')})
             hook_handle('PreToolUse', {
                 'conversationId': 'conv-hook',
                 'cwd': str(self.base / 'repo'),
@@ -279,18 +432,121 @@ class MonitorAndMcpAppTests(unittest.TestCase):
             (run_new / 'prompt.md').write_text('重做 UI', encoding='utf-8')
             bound = link_submitted_run(self.state_dir, req, '重做 UI')
             self.assertEqual(bound, 'conv-hook')
-            snap = collect_monitor_snapshot(self.state_dir, codex_home=self.codex_home, scope='current')
+            self.assertEqual(collect_monitor_snapshot(self.state_dir, codex_home=self.codex_home)['runs'], [])
+            snap = collect_monitor_snapshot(self.state_dir, codex_home=self.codex_home, conversation_id='conv-hook')
             self.assertEqual(snap['active_conversation_id'], 'conv-hook')
-            self.assertEqual([r['run_dir'] for r in snap['runs']], [str(run_new)])
+            self.assertEqual([Path(r['run_dir']) for r in snap['runs']], [run_new])
         finally:
             os.environ.pop('CODEX_SUBAGENT_STATE_DIR', None)
             os.environ.pop('CODEX_SUBAGENT_PLUGIN_CONFIG', None)
+
+    def make_dispatch(self, conversation, *, task_id='', task='same prompt', tool='codex_start'):
+        args = {'workdir': str(self.base / 'repo'), 'lane': 'ui', 'task': task}
+        if task_id:
+            args['task_id'] = task_id
+        return {
+            'conversationId': conversation, 'cwd': args['workdir'],
+            'toolCall': {'name': 'call_mcp_tool', 'args': {
+                'ServerName': 'antigravity-efficiency_codex', 'ToolName': tool,
+                'Arguments': args,
+            }},
+        }
+
+    def make_pending_run(self, name, *, task_id='', task='same prompt', workdir=None,
+                         diff_stat=None, changed_files=None):
+        run = self.state_dir / 'runs' / name
+        run.mkdir()
+        req = {'run_dir': str(run), 'run_id': name, 'created_at': time.time(),
+               'workdir': str(workdir or self.base / 'repo'), 'lane': 'ui', 'task_id': task_id}
+        write_json(run / 'request.json', req)
+        write_json(run / 'result.json', {
+            'run_id': name, 'status': 'ok', 'changed_files': changed_files or [],
+            'diff_stat': diff_stat or {},
+        })
+        (run / 'prompt.md').write_text(task, encoding='utf-8')
+        return run, req
+
+    def test_task_id_beats_newer_same_workspace_and_lane(self):
+        record_hook_pre_tool_use(self.state_dir, self.make_dispatch('conv-A', task_id='job-a'))
+        record_hook_pre_tool_use(self.state_dir, self.make_dispatch('conv-B', task_id='job-b'))
+        _, req = self.make_pending_run('job-a', task_id='job-a')
+        self.assertEqual(link_submitted_run(self.state_dir, req, 'same prompt'), 'conv-A')
+
+    def test_distinct_task_ids_do_not_fall_back_to_identical_prompts(self):
+        record_hook_pre_tool_use(self.state_dir, self.make_dispatch('conv-A', task_id='job-a'))
+        _, req = self.make_pending_run('unrelated-job', task_id='different-id')
+        self.assertEqual(link_submitted_run(self.state_dir, req, 'same prompt'), '')
+
+    def test_multiple_identical_pending_calls_are_not_assigned(self):
+        record_hook_pre_tool_use(self.state_dir, self.make_dispatch('conv-A'))
+        record_hook_pre_tool_use(self.state_dir, self.make_dispatch('conv-B'))
+        _, req = self.make_pending_run('ambiguous-job')
+        self.assertEqual(link_submitted_run(self.state_dir, req, 'same prompt'), '')
+
+    def test_same_workspace_and_lane_are_not_enough_to_infer_owner(self):
+        record_hook_pre_tool_use(self.state_dir, self.make_dispatch('conv-A', task='different prompt'))
+        _, req = self.make_pending_run('unrelated-job')
+        self.assertEqual(link_submitted_run(self.state_dir, req, 'same prompt'), '')
+
+    def test_post_hook_cannot_assign_unrelated_runs(self):
+        r1, _ = self.make_pending_run('r1', task_id='job-a')
+        r2, _ = self.make_pending_run('r2', task_id='job-b')
+        for tool in ('codex_status', 'codex_start'):
+            with self.subTest(tool=tool):
+                with patch.dict(os.environ, {'CODEX_SUBAGENT_STATE_DIR': str(self.state_dir),
+                                             'CODEX_SUBAGENT_PLUGIN_CONFIG': str(self.base / 'absent.json')}):
+                    hook_handle('PostToolUse', self.make_dispatch('conv-A', tool=tool))
+                snap = collect_monitor_snapshot(self.state_dir, codex_home=self.codex_home,
+                                                scope='current', conversation_id='conv-A')
+                self.assertTrue({str(r1), str(r2)}.isdisjoint(r['run_dir'] for r in snap['runs']))
+
+    def test_git_evidence_paths_are_relative_to_repo_root_not_run_workdir(self):
+        top = self.base / 'repo'
+        leaf = top / 'apps' / 'web'
+        leaf.mkdir(parents=True)
+        run, _ = self.make_pending_run('git-change', workdir=leaf, changed_files=['apps/web/main.ts'],
+                                      diff_stat={'source': 'git_snapshots', 'path_base': str(top)})
+        details = read_session_detail(self.state_dir, codex_home=self.codex_home, scope='all', run_dir=str(run))
+        self.assertEqual(details['changed_files'], [
+            {'path': 'apps/web/main.ts', 'uri': (leaf / 'main.ts').as_uri()},
+        ])
+
+    def test_event_evidence_paths_keep_the_run_workdir(self):
+        leaf = self.base / 'repo' / 'apps' / 'web'
+        leaf.mkdir(parents=True)
+        run, _ = self.make_pending_run('event-change', workdir=leaf, changed_files=['main.ts'],
+                                      diff_stat={'source': 'file_change_events'})
+        details = read_session_detail(self.state_dir, codex_home=self.codex_home, scope='all', run_dir=str(run))
+        self.assertEqual(details['changed_files'], [{'path': 'main.ts', 'uri': (leaf / 'main.ts').as_uri()}])
+
+    def test_manual_all_followup_preserves_verified_owner_not_current_chat(self):
+        service = Service()
+        with patch('mcp_server.codex_home_dir', return_value=self.codex_home), \
+             patch.object(service, 'submit', return_value={'accepted': True}) as submit:
+            hook_handle_payload = self.make_dispatch('unrelated-active-chat', tool='codex_status')
+            record_hook_pre_tool_use(self.state_dir, hook_handle_payload)
+            fields = {'scope': 'all', 'run_dir': str(self.run_conv_a), 'thread_id': self.sub_thread,
+                      'prompt': 'follow up', 'sandbox': 'read-only'}
+            service.panel_send(fields, {'defaultSandbox': 'workspace-write'}, self.state_dir)
+            submit_fields = submit.call_args.args[1]
+            self.assertEqual(submit_fields['conversation_id'], 'conv-A')
+            self.assertEqual(submit_fields['sandbox'], 'read-only')
+            with self.assertRaises(ValueError):
+                service.panel_send({**fields, 'conversation_id': 'other-chat'},
+                                   {'defaultSandbox': 'workspace-write'}, self.state_dir)
+
+    def test_anonymous_panel_send_cannot_claim_pending_hook(self):
+        record_hook_pre_tool_use(self.state_dir, self.make_dispatch('conv-A'))
+        _, req = self.make_pending_run('anonymous')
+        self.assertEqual(link_submitted_run(self.state_dir, req, 'same prompt',
+                                            explicit_conversation_id=None), '')
 
     def test_single_line_title_and_mcp_protocol(self):
         self.assertEqual(extract_single_line_title('# Task\n## My request:\n完成核心设计\n细节很多'), '完成核心设计')
         html = render_monitor_html(ROOT)
         self.assertIn('window.__MCP_EXT_APPS__=', html)
-        self.assertIn('marquee-pan', html)
+        self.assertNotIn('marquee-pan', html)
+        self.assertIn('data-narrow-view', html)
         self.assertIn('codex-dot', html)
         self.assertIn('composerInput', html)
         self.assertIn('codex_panel_send', html)

@@ -29,7 +29,7 @@ class MCPTests(unittest.TestCase):
         rows = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual([row['result']['protocolVersion'] for row in rows[:4]],list(VERSIONS))
         self.assertEqual(rows[4]['result'],{})
-        self.assertEqual(len(rows[5]['result']['tools']),12)
+        self.assertEqual(len(rows[5]['result']['tools']),13)
         self.assertEqual(rows[6]['result']['resources'][0]['mimeType'],'text/html;profile=mcp-app')
 
     def test_config_merge_redaction_and_path_precedence(self):

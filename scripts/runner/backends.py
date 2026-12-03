@@ -380,6 +380,27 @@ def cli_backend(req: dict, run: Path, *, schema=None, prompt=None) -> dict:
         delay = min(1, delay * 2)
     return state
 
+def inspect_sdk_turn(executable, workdir, thread_id, turn_id):
+    """Query one recorded turn via the SDK without resuming or starting a turn."""
+    from openai_codex.client import CodexClient, CodexConfig
+    config = CodexConfig(codex_bin=str(executable), cwd=str(workdir), config_overrides=(),
+                         client_name='codex_subagent', client_title='Codex Subagent', client_version=VERSION)
+    client = CodexClient(config=config, approval_handler=lambda *_: {'decision': 'decline'})
+    try:
+        client.start()
+        client.initialize()
+        response = client.thread_read(thread_id, include_turns=True)
+        thread = response.thread.model_dump(mode='json', by_alias=True, exclude_none=True)
+        if not isinstance(thread, dict) or thread.get('id') != thread_id:
+            return None
+        matches = [turn for turn in thread.get('turns', [])
+                   if isinstance(turn, dict) and turn.get('id') == turn_id]
+        status = matches[0].get('status') if len(matches) == 1 else None
+        return status if isinstance(status, str) else None
+    finally:
+        client.close()
+
+
 def sdk_backend(req: dict, run: Path, *, schema=None, prompt=None) -> dict:
     from openai_codex.client import CodexClient, CodexConfig
     state = empty_execution()

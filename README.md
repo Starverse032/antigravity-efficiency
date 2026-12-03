@@ -4,33 +4,41 @@
 
 # Antigravity Efficiency
 
-**面向 Google Antigravity 的原生多 Agent 协作与执行增强插件**：让主 Agent（Gemini）在对话中直接通过结构化 MCP 工具委派本机 Codex CLI、跟踪状态并验收交付，同时优化频繁审批弹窗、任务提前中断与上下文浪费问题。
+**面向 Google Antigravity 的原生多 Agent 协作与执行增强插件**：让主 Agent（Gemini）在对话中直接通过结构化 MCP 工具委派本机 Codex CLI、跟踪状态并验收交付。
 
-![Version](https://img.shields.io/badge/version-v4.1.0-blue)
+![Version](https://img.shields.io/badge/version-v4.2.0--preview.3-gray)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-green)
 ![Dependencies](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E7%BA%AF%E6%A0%87%E5%87%86%E5%BA%93-brightgreen)
 ![Host](https://img.shields.io/badge/Host-Antigravity%20Native%20Plugin-orange)
+
+> **4.2.0-preview.3（预发布）**：[下载本版](https://github.com/Starverse032/antigravity-efficiency/releases/tag/v4.2.0-preview.3)。解压后从含 `plugin.json` 的目录安装。预览版和 [最新稳定版](https://github.com/Starverse032/antigravity-efficiency/releases/latest) 分开提供。
 
 ---
 
 ## 它能做什么（核心亮点）
 
 1. **原生 MCP 多 Agent 协作与 Harness 监控侧边栏**
-   通过纯标准库 stdio MCP 服务（服务器名 `antigravity-efficiency_codex`），既可同步/后台委派本机 Codex，又内置 **Codex Desktop 风格监控侧边栏**（支持 Antigravity **左侧边栏** 与 **对话右侧边栏**）：默认仅展示当前 Antigravity 会话开启的子 Agent（可手动切换显示全部子 Agent，不混入无关桌面端会话），单行标题悬停平滑滚动，以同款小蓝点指示任务状态，主面板右侧蓝气泡显示委派消息、中间默认折叠工具过程、左侧对齐展示 Codex 答复，同时完整保留 Codex Desktop 双向会话同步功能。
+   通过纯标准库 stdio MCP 服务（`antigravity-efficiency_codex`）委派本机 Codex。石墨色工作台沿用紧凑项目和任务列表、低对比度选中行、线框图标与折叠过程。宽屏分栏，窄侧栏在列表和详情之间切换；默认当前范围需要确定的会话标识。
 2. **零额外 API Key，复用本机 Codex 配置**
    自动发现本地 Codex CLI，直接继承你已有的登录态、默认模型与推理强度（effort），无需单独申请 API Key 或重复付费。
 3. **多任务并发与会话续接**
    内置共享调度队列（默认最多 10 路并行）、按 `lane` 分工、通过 `resume` UUID 续接既有线程、有界等待、分阶段取消及文件改动验收回执。
 4. **确定性审批辅助（`PreToolUse` Hook）**
-   默认自动放行插件内只读查询工具（如 `codex_wait`、`codex_status`、`codex_doctor`、`codex_config`），减少无意义弹窗；可选为可信工作区的安全只读/测试命令开启辅助放行，未知命令、复合语法、出沙箱或敏感操作自动退回 Antigravity 原生权限系统。
-5. **轻量持续执行保护（`PostToolUse` + `Stop` Hook）**
-   通过 `codex_task_state` 显式登记复杂任务的目标与验收条件，防止主 Agent 在仍有未完成项或后台子任务未验收时提前停止，并受最大续跑次数、时长和连续失败次数上限约束。
-6. **开箱即用的主 Agent 协作规则**
-   `rules/AGENTS.md` 随插件启用自动加载，规范主 Agent 合理分解任务、合并关联操作、独立复核 Codex 改动并对最终交付负责。
+   插件可为已配置的只读工具和受信工作区内的特定命令提供权限提示，最终由宿主裁定；不会保证每次免弹窗。对常见 `git push`，会解释命令想改什么，但不批准、不代为运行。
+5. **可选持续执行保护（默认关闭）**
+   只有配置文件明确设置 `continuousExecution.enabled: true`，并通过 `codex_task_state` 登记任务后，旧 Stop 保护才可能请求继续。保留已有次数、时长和失败上限。
+6. **按需阅读协作指南**
+   原随插件加载的通用规则改为 [协作指南](references/agent-collaboration-guide.md)，不随插件启动写入主 Agent 上下文。
 7. **向后兼容独立 CLI**
    除 Antigravity 原生插件外，仍保留 `scripts/codex_run.py` 供 Claude Code、Cursor、WorkBuddy、Gemini CLI 等其他宿主直接使用。
 
 ---
+
+## 会话归属和验收状态
+
+- 只有能确认归属的子任务才会显示在「当前会话」。当宿主打开面板却未给出可用的会话标识时，先显示「未绑定」；可以主动切换到全部。不会根据最近对话、面板宽度或历史转录猜测归属。
+- 面板切换任务时，以当前任务的详情和权限设置为准。切换尚未完成前不会把跟进投到上一条任务。
+- 运行成功与验收通过是两件事。没有配置检查命令、必需文件或结构化验收的任务会显示「未配置验收」，不是「验收通过」。SDK 中断后若终态未知，请参阅[待核实队列恢复](references/troubleshooting.md)，不要通过清库来解锁。
 
 ## 插件包含的组件
 
@@ -39,7 +47,7 @@
 | `plugin.json` | Manifest | Antigravity 原生插件清单与元数据 |
 | `mcp_config.json` | MCP Server | 启动纯标准库 stdio MCP 服务（`scripts/mcp_server.py`） |
 | `hooks.json` | Lifecycle Hooks | 注册 `PreToolUse`、`PostToolUse`、`Stop` 事件处理 |
-| `rules/AGENTS.md` | Agent Rules | 主 Agent 协作、调度与验收规范（启用即生效） |
+| `references/agent-collaboration-guide.md` | 手动指南 | 可按需打开，不自动加载 |
 | `skills/codex-subagent/SKILL.md` | Skill | `/codex-subagent` 触发与双端委派操作指引 |
 | `config/plugin.defaults.json` | Defaults | 开箱即用的默认策略与并发/安全配置 |
 | `scripts/codex_run.py` | Standalone CLI | 供其他宿主或终端直接调用的通用 runner |
@@ -65,7 +73,7 @@ agy plugin enable antigravity-efficiency
 
 ### 方式 2：从 GitHub Release 下载安装包（免 Git）
 
-1. 前往 [Releases 页面](https://github.com/Starverse032/antigravity-efficiency/releases/latest) 下载 `antigravity-efficiency-v4.1.0.zip`（可选下载 `SHA256SUMS.txt` 校验完整性）并解压。
+1. 从 [Release 列表](https://github.com/Starverse032/antigravity-efficiency/releases) 选择稳定或预发布版本，下载 ZIP 并解压。
 2. 运行 `agy plugin install <解压目录>`；或直接将解压后的文件夹放到 Antigravity 用户插件目录：
    - **Windows**：`%USERPROFILE%\.gemini\config\plugins\antigravity-efficiency`
    - **macOS / Linux**：`~/.gemini/config/plugins/antigravity-efficiency`
@@ -113,7 +121,22 @@ python scripts/doctor.py
 在 Antigravity App（`v2.34.0+`）中有三种入口打开监控侧边栏：
 - **左侧边栏全宽页面**：点击左侧边栏 **Plugins → Codex 监控**。
 - **对话右侧辅助面板**：在对话右上角 **Overview → Plugins**、右侧栏 **`+`** 或 **更多 (`⋯`) → Plugins** 打开 **Codex 监控**。
-- **对话内调用**：让主 Agent 执行 `codex_panel`（默认仅展示当前 Antigravity 会话开出的子 Agent；可点击侧栏开关手动切换为「显示全部子 Agent」）。
+- **对话内调用**：让主 Agent 执行 `codex_panel`（有明确会话标识时仅展示其子 Agent；手动打开收到空参数时不会自动猜测，可手动切到全部）。
+
+### 看懂一次 Git 推送
+
+原生工具提出单行 `git push` 时，插件给这次调用附一条中文说明。例如：
+
+| 原生请求 | 说明的重点 |
+|---|---|
+| `git push -u origin main` | 尝试把本地提交推到名为 `origin` 的目标并设置上游，**不代表已经推送**。 |
+| `git push --dry-run origin HEAD:refs/heads/main` | 预演如何更新 `main`，不提交本次远端引用更新；仍可能联网或触发本地钩子。 |
+| `git push --force-with-lease origin main` | 有条件地覆盖已有提交，并不是普通推送。 |
+| `git push origin :refs/heads/main` | 请求删除远端引用，而非删除本地文件。 |
+
+- **在哪看：** 由宿主决定是否和在哪里显示 [PreToolUse 的 `reason`](https://antigravity.google/docs/hooks#pretooluse)。当前会话侧栏的「最近的推送说明」也可查看最近十分钟内收到的最后一条事件。它不是审批框；一次调用最多留一条卡片。全局视图、缺少可靠调用/会话标识、或不匹配的工作区不会展示。没有设置 `approvalAssist.enabled` 为真时不记录提示。
+- **不猜目的地：** 仅显示命令中写明的常见别名、常见目标名或操作类型；不读取 remote URL、当前提交、Git 凭据或原始对话。自定义名不会回显。原始命令、路径、URL 和调用标识不会写入这项提示的缓存；最多保留 64 条，过期后不再展示，下一次写入清理过期记录。复杂组合、URL 和未知选项不按普通推送解释。
+- **如果界面没有说明：** 在插件目录运行 `python scripts/explain_push.py`，再粘贴单独一行待核对的命令（不要在 shell 提示符下直接粘贴）。只在本机分析文字，不运行 Git，不留记录。该工具不代替检查原生请求的实际仓库、权限和参数。
 
 ### 3. 常见用法示例
 
@@ -123,8 +146,8 @@ python scripts/doctor.py
   > 「用 Codex 后台并行改造 `api` 和 `worker` 两个模块（按独立 `lane` 派发），完成后汇总验证结果。」
 - **只读代码审查**：
   > 「让 Codex 以 `read-only` 沙箱审查本次重构 diff，只输出高风险漏洞与回归点。」
-- **显式启动持续执行护航**：
-  > 「`/codex-subagent` 用 `codex_task_state` 登记重构目标和验收条件，分阶段委派 Codex 完成并确保全量测试通过后再结束。」
+- **显式启动持续执行护航**（先在配置中单独开启）：
+  > 「`/codex-subagent` 用 `codex_task_state` 登记重构目标和验收条件，分阶段委派 Codex 完成并按项目要求核对相关验收条件后再结束。」
 
 ### 4. MCP 工具一览
 
@@ -133,6 +156,7 @@ python scripts/doctor.py
 | `codex_panel` | 打开 **Codex 实时监控侧边栏**（左栏 Plugins 全宽 + 对话右侧辅助栏），实时聚合运行态与桌面端同步会话 | 是 |
 | `codex_run` | 同步执行 Codex 任务，直接返回终态验收回执 | 否 |
 | `codex_start` | 后台派发 Codex 任务，立即返回 `run_dir` 接单回执 | 否 |
+| `codex_receipt` | 用完整 `run_id` 只查是否接单及当前状态，不读取对话、不另起任务 | 是 |
 | `codex_wait` | 有界等待后台任务完成（默认 60s，上限 300s；超时后任务继续运行） | 是 |
 | `codex_status` | 查询指定 `run_dir` 的运行状态与最新进度 | 是 |
 | `codex_cancel` | 请求取消指定运行并保留已产生的进度与日志 | 否 |
@@ -181,7 +205,7 @@ python scripts/doctor.py
     ]
   },
   "continuousExecution": {
-    "enabled": true,
+    "enabled": false,
     "maxContinuations": 3,
     "maxDurationMinutes": 45,
     "maxConsecutiveFailures": 3
@@ -226,7 +250,6 @@ antigravity-efficiency/
 │   ├── logo.svg                   # 插件图标
 │   └── panel.html                 # MCP App 实时监控面板
 ├── config/plugin.defaults.json    # 默认配置
-├── rules/AGENTS.md                # 主 Agent 协作规则
 ├── skills/codex-subagent/SKILL.md # /codex-subagent Skill
 ├── scripts/
 │   ├── mcp_server.py              # 标准库 MCP 服务端
@@ -281,3 +304,9 @@ agy plugin validate --strict .
     </td>
   </tr>
 </table>
+
+### 重复派发与桌面端对话锁
+
+给一次逻辑任务传入固定且唯一的 `task_id`。相同 ID、相同输入的重试返回已有接单记录；真正的新任务用新 ID。拿到完整 `run_id` 后可用 `codex_receipt` 查状态，不续跑、不发送消息、不取消任务。详细输出仍走原面板或显式等待。
+
+若 Codex Desktop 正写入同一线程，或无法确认该线程没有其他写入者，插件会停止直接续接，不删除锁文件。线程、工作区和权限都能核实时可用面板中的官方队列，否则回到 Desktop 继续。检查后的瞬间仍可能发生竞争；锁由 Codex 最终裁定。

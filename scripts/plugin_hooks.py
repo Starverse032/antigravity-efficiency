@@ -5,7 +5,8 @@ import sys
 
 sys.dont_write_bytecode = True
 from runner.dispatch import state_dir
-from runner.monitor import record_conversation_focus, record_hook_post_tool_use, record_hook_pre_tool_use
+from runner.monitor import record_hook_pre_tool_use, record_push_note
+from runner.push_note import explain_push
 from runner.plugin_config import load_config
 from runner.policy import pre_tool_use
 from runner.task_state import Tasks
@@ -23,18 +24,27 @@ def handle(event, payload):
         raise ValueError('expected an event object')
     config, _ = load_config()
     shared = state_dir(config['codex']['stateDir'] or None)
-    if event == 'SessionStart':
-        _safe_track(record_conversation_focus, shared, payload)
-        return {}
     if event == 'PreToolUse':
         _safe_track(record_hook_pre_tool_use, shared, payload)
-        return pre_tool_use(payload, config)
-    if event in {'PostToolUse', 'Stop'}:
+        result = pre_tool_use(payload, config)
+        call = payload.get('toolCall')
+        if (config['approvalAssist']['enabled'] and isinstance(call, dict)
+                and call.get('name') == 'run_command' and isinstance(call.get('args'), dict)
+                and result == {'decision': 'allow'}):
+            args = call['args']
+            line = args.get('CommandLine', args.get('command'))
+            note = explain_push(line, args.get('BypassSandbox') is True or payload.get('BypassSandbox') is True)
+            if note:
+                _safe_track(record_push_note, shared, payload, note)
+                # This field is explanatory only: no change in decision or permissions.
+                result['reason'] = note['title'] + '：' + note['text']
+        return result
+    limits = config['continuousExecution']
+    if limits['enabled']:
         if event == 'Stop':
-            _safe_track(record_conversation_focus, shared, payload)
-            return Tasks().stop(payload, config['continuousExecution'], shared)
-        _safe_track(record_hook_post_tool_use, shared, payload)
-        Tasks().post(payload, shared)
+            return Tasks().stop(payload, limits, shared)
+        if event == 'PostToolUse':
+            Tasks().post(payload, shared)
     return {}
 
 

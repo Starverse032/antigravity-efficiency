@@ -26,7 +26,7 @@ The default reply is plain text. Caller-authored checks and required files still
 
 `run` and `wait` print JSON with `status`, `exit_code`, `thread_id`, `run_id`, `run_dir`, `duration_s`, `final_message`, `changed_files`, `diff_stat`, `errors` and a verification summary. The full `result.json` includes execution and process evidence.
 
-- Inspect `execution.status` and `verification` independently. Successful execution and machine checks cover the checks configured for the task. Assess the full user request before reporting completion.
+- Inspect `execution.status` and `verification.status` independently. `not_configured` means no acceptance commands, required files, or output schema were configured. A completed run can still return `status: ok` and exit code 0, but it has no machine acceptance result. `passed` means the configured checks passed; `failed` means verification found an error or could not complete. `not_run` means the verifier was not reached. Assess the full user request before reporting completion.
 - Use `changed_files` and `diff_stat` as evidence of observed changes. Git comparisons can include other edits made during the run. Event coverage in non-Git directories depends on the backend and may omit changes made by commands.
 - Compare `last_event_at` with `runner_heartbeat_at`. A current heartbeat indicates a live supervisor. Recent events show backend activity.
 - Inspect `events.jsonl`, `stderr.log` and `check-NN.log` only when needed. Keep logs under the same access controls as the task and source files.

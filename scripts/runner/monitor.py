@@ -9,6 +9,7 @@ preserve bidirectional Codex Desktop synchronization.
 from __future__ import annotations
 
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
@@ -21,6 +22,7 @@ import time
 
 from .dispatch import read_state, tables as dispatch_tables, ticket_alive
 from .plugin_config import redact
+from .policy import plugin_tool
 from .store import TERMINAL, plain_directory, read_json
 
 try:
@@ -32,7 +34,8 @@ VALID_THREAD_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{7,127}$')
 PANEL_HTML_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
 ROLLOUT_CACHE: dict[str, tuple[int, int, list[dict]]] = {}
 LINKS_DB = 'monitor-links.sqlite3'
-LINKS_SCHEMA_VERSION = 1
+LINKS_SCHEMA_VERSION = 2
+PUSH_NOTE_LIFETIME = 600  # seconds visible; stale rows pruned on the next write
 
 INTERNAL_PROMPT_TAIL_RE = re.compile(
     r'\n+Put exported deliverables inside this run-owned directory:[\s\S]*$',
@@ -46,14 +49,6 @@ def codex_home_dir() -> Path:
     if raw and raw.strip():
         return Path(os.path.expandvars(raw)).expanduser().resolve()
     return (Path.home() / '.codex').expanduser().resolve()
-
-
-def antigravity_brain_dir() -> Path | None:
-    """Return the Antigravity brain directory when explicitly set or default."""
-    explicit = os.environ.get('ANTIGRAVITY_BRAIN_DIR')
-    if explicit and explicit.strip():
-        return Path(os.path.expandvars(explicit)).expanduser().resolve()
-    return (Path.home() / '.gemini' / 'antigravity' / 'brain').expanduser().resolve()
 
 
 def normalize_fs_path(raw: str | None) -> str:
@@ -184,6 +179,11 @@ def safe_read_text(path: Path, *, max_bytes: int = 32768) -> str:
     return text
 
 
+def _read_owned_text(run_dir: Path, filename: str, *, max_bytes: int) -> str:
+    path = run_dir / filename
+    return safe_read_text(path, max_bytes=max_bytes) if path.resolve() == path else ''
+
+
 def tail_lines(path: Path, *, max_bytes: int = 131072) -> list[str]:
     """Read complete UTF-8 lines from the tail of a log/JSONL file without locking."""
     try:
@@ -246,6 +246,15 @@ def _init_links_db(db: sqlite3.Connection) -> None:
             workdir TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS push_notes (
+            conversation_key TEXT NOT NULL,
+            call_key TEXT NOT NULL,
+            workspace_key TEXT NOT NULL,
+            observed REAL NOT NULL,
+            title TEXT NOT NULL,
+            detail TEXT NOT NULL,
+            PRIMARY KEY(conversation_key, call_key)
+        );
         CREATE INDEX IF NOT EXISTS idx_run_links_conv ON run_links(conversation_id, created_at DESC);
         PRAGMA user_version = {LINKS_SCHEMA_VERSION};
     ''')
@@ -273,8 +282,8 @@ def _links_tx(shared_state: Path):
 
 @contextmanager
 def _links_ro(shared_state: Path):
-    db_path = Path(shared_state) / LINKS_DB
-    if not db_path.is_file():
+    db_path = (Path(shared_state) / LINKS_DB).absolute()
+    if not db_path.is_file() or db_path.resolve() != db_path:
         yield None
         return
     with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=0.25)) as db:
@@ -282,276 +291,241 @@ def _links_ro(shared_state: Path):
         yield db
 
 
-def _extract_conv_title(payload: dict) -> str:
-    raw = str(payload.get('lastUserInput') or '').strip()
-    if raw:
-        return short_text(raw, 80)
-    transcript_raw = str(payload.get('transcriptPath') or '').strip()
-    if transcript_raw:
-        tpath = Path(transcript_raw)
-        if tpath.is_file():
-            try:
-                with tpath.open('rb') as handle:
-                    first = handle.read(8192).decode('utf-8', 'replace').splitlines()
-                for line in first[:6]:
-                    obj = json.loads(line)
-                    if obj.get('source') == 'USER' and obj.get('content'):
-                        return short_text(str(obj['content']), 80)
-            except (OSError, ValueError):
-                pass
-    return ''
+def panel_conversation_id(value: str | None) -> str:
+    if not isinstance(value, str) or len(value) > 240 or any(ord(char) < 32 for char in value):
+        return ''
+    return value.strip()
 
 
-def record_conversation_focus(shared_state: Path, payload: dict) -> None:
-    """Persist the currently active Antigravity conversation ID from any lifecycle hook."""
-    conv = str(payload.get('conversationId') or '').strip()
-    if not conv:
+def record_push_note(shared_state: Path, payload: dict, note: dict) -> None:
+    """Store only fixed-vocabulary text for a native call. Never log the shell line."""
+    conv = panel_conversation_id(payload.get('conversationId'))
+    call = payload['toolCall']
+    call_id = call.get('id')
+    if not conv or not isinstance(call_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', call_id):
         return
+    args = call['args']
+    cwd = args.get('Cwd', args.get('cwd', payload.get('cwd', '')))
+    workspace = path_normkey(cwd) if isinstance(cwd, str) and os.path.isabs(cwd) else ''
     now = time.time()
-    title = _extract_conv_title(payload)
-    workspaces = payload.get('workspacePaths') or []
-    workspace = normalize_fs_path(str(workspaces[0] if workspaces else (payload.get('cwd') or '')))
     with _links_tx(shared_state) as db:
-        existing = db.execute('SELECT title, workspace FROM conversation_history WHERE conversation_id=?', (conv,)).fetchone()
-        effective_title = title or (existing['title'] if existing else '')
-        effective_ws = workspace or (existing['workspace'] if existing else '')
-        db.execute(
-            'INSERT OR REPLACE INTO conversation_focus VALUES (1, ?, ?, ?, ?)',
-            (conv, effective_title, effective_ws, now),
-        )
-        db.execute(
-            'INSERT OR REPLACE INTO conversation_history VALUES (?, ?, ?, ?)',
-            (conv, effective_title, effective_ws, now),
-        )
+        db.execute('DELETE FROM push_notes WHERE observed < ?', (now - PUSH_NOTE_LIFETIME,))
+        db.execute('INSERT OR IGNORE INTO push_notes VALUES(?,?,?,?,?,?)',
+                   (_prompt_digest(conv), _prompt_digest(call_id), _prompt_digest(workspace),
+                    now, note['title'], note['text']))
+        db.execute('DELETE FROM push_notes WHERE rowid IN (SELECT rowid FROM push_notes '
+                   'ORDER BY observed DESC, rowid DESC LIMIT -1 OFFSET 64)')
+
+
+def latest_push_note(shared_state: Path, conversation: str, workspace: str):
+    """Return only the latest recent note for exactly this requested conversation."""
+    if not conversation:
+        return None
+    try:
+        with _links_ro(shared_state) as db:
+            if db is None or db.execute('PRAGMA user_version').fetchone()[0] < 2:
+                return None
+            now = time.time()
+            row = db.execute(
+                'SELECT title,detail,observed FROM push_notes WHERE conversation_key=? '
+                'AND observed BETWEEN ? AND ? ' + ('AND workspace_key=? ' if workspace else '') +
+                'ORDER BY observed DESC, rowid DESC LIMIT 1',
+                (_prompt_digest(conversation), now-PUSH_NOTE_LIFETIME, now,
+                 *((_prompt_digest(workspace),) if workspace else ())),
+            ).fetchone()
+            if row:
+                return {'for_conversation': conversation, 'title':row['title'], 'text':row['detail'],
+                        'observed_at':row['observed']}
+    except (OSError, sqlite3.Error, ValueError):
+        pass
+    return None
 
 
 def record_hook_pre_tool_use(shared_state: Path, payload: dict) -> None:
-    """Track conversation focus and pending Codex dispatches before execution."""
-    record_conversation_focus(shared_state, payload)
+    """Track only a pending dispatch identity; never read the conversation transcript."""
     call = payload.get('toolCall') or {}
     if not isinstance(call, dict):
         return
-    name = str(call.get('name') or '')
-    args = call.get('args')
-    if not isinstance(args, dict):
+    tool_name, args = plugin_tool(call)
+    if tool_name not in {'codex_run', 'codex_start'}:
         return
-    conv = str(payload.get('conversationId') or '').strip()
-    if not conv:
+    conv = panel_conversation_id(payload.get('conversationId'))
+    if not conv or (args.get('conversation_id') and panel_conversation_id(args['conversation_id']) != conv):
         return
-    tool_name = ''
-    tool_args = {}
-    if name == 'call_mcp_tool' and args.get('ServerName') in {'antigravity-efficiency_codex', 'codex-subagent_codex', 'codex'}:
-        tool_name = str(args.get('ToolName') or '')
-        tool_args = args.get('Arguments') if isinstance(args.get('Arguments'), dict) else {}
-    elif any(suffix in name for suffix in ('codex_run', 'codex_start')):
-        tool_name = 'codex_run' if 'codex_run' in name else 'codex_start'
-        tool_args = args
-    elif name == 'run_command':
-        cmd = str(args.get('CommandLine') or args.get('command') or '')
-        if 'codex_run.py' in cmd and any(op in cmd for op in (' run ', ' start ', ' resume ')):
-            tool_name = 'cli_dispatch'
-            tool_args = {'workdir': str(args.get('Cwd') or args.get('cwd') or payload.get('cwd') or '')}
-    if tool_name not in {'codex_run', 'codex_start', 'cli_dispatch'}:
+    workdir = path_normkey(args.get('workdir'))
+    lane = str(args.get('lane') or '')
+    task_id = str(args.get('task_id') or '')
+    prompt_hash = _prompt_digest(args.get('task'))
+    if not workdir or not prompt_hash:
         return
 
     now = time.time()
-    title = _extract_conv_title(payload)
-    workdir = path_normkey(str(tool_args.get('workdir') or payload.get('cwd') or ''))
-    lane = str(tool_args.get('lane') or '')
-    task_id = str(tool_args.get('task_id') or '')
-    prompt_hash = _prompt_digest(str(tool_args.get('task') or ''))
     with _links_tx(shared_state) as db:
         db.execute('DELETE FROM pending_dispatches WHERE created_at < ?', (now - 1800,))
         db.execute(
-            '''INSERT INTO pending_dispatches
-               (conversation_id, conversation_title, workdir, lane, task_id, prompt_hash, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?)''',
-            (conv, title, workdir, lane, task_id, prompt_hash, now),
+            'INSERT INTO pending_dispatches '
+            '(conversation_id, conversation_title, workdir, lane, task_id, prompt_hash, created_at) '
+            'VALUES (?, ?, ?, ?, ?, ?, ?)',
+            (conv, '', workdir, lane, task_id, prompt_hash, now),
         )
 
 
-def link_submitted_run(shared_state: Path, req: dict, prompt_text: str, *, explicit_conversation_id: str = '') -> str:
-    """Bind a freshly created run_dir to its originating Antigravity conversation."""
+def link_submitted_run(shared_state: Path, req: dict, prompt_text: str, *, explicit_conversation_id: str | None = '') -> str:
+    """Persist one exact run binding, preserving any existing owner of an idempotent run."""
+    if explicit_conversation_id is None:
+        return ''
     run_dir = str(Path(req['run_dir']).resolve())
     run_id = str(req.get('run_id') or '')
     workdir = path_normkey(req.get('workdir'))
+    if not run_id or not workdir:
+        return ''
+    # An idempotent submit can reuse an existing run_dir but still carry the
+    # fresh candidate's ID. Do not consume hook attribution for that candidate.
+    request_file = Path(run_dir) / 'request.json'
+    try:
+        stored = safe_read_json(request_file) if request_file.resolve() == request_file else None
+    except (OSError, ValueError, RuntimeError):
+        return ''
+    if (not isinstance(stored, dict) or stored.get('run_id') != run_id
+            or path_normkey(stored.get('workdir')) != workdir):
+        return ''
     lane = str(req.get('lane') or '')
     task_id = str(req.get('task_id') or '')
     p_hash = _prompt_digest(prompt_text)
     now = time.time()
 
     with _links_tx(shared_state) as db:
-        existing = db.execute('SELECT conversation_id FROM run_links WHERE run_dir=?', (run_dir,)).fetchone()
-        if existing and existing['conversation_id'] and not explicit_conversation_id:
-            return str(existing['conversation_id'])
+        existing = db.execute(
+            'SELECT run_id, workdir, conversation_id FROM run_links WHERE run_dir=?', (run_dir,),
+        ).fetchone()
+        if existing:
+            return (str(existing['conversation_id'])
+                    if existing['run_id'] == run_id and existing['workdir'] == workdir else '')
 
-        conv = explicit_conversation_id.strip() if explicit_conversation_id else ''
-        title = ''
-        if not conv:
+        conv = panel_conversation_id(explicit_conversation_id)
+        if not conv and p_hash:
             rows = db.execute(
-                'SELECT * FROM pending_dispatches WHERE created_at >= ? ORDER BY id DESC',
-                (now - 60,),
+                'SELECT id, conversation_id FROM pending_dispatches '
+                'WHERE created_at >= ? AND workdir=? AND lane=? AND task_id=? AND prompt_hash=? LIMIT 2',
+                (now - 60, workdir, lane, task_id, p_hash),
             ).fetchall()
-            matched_id = None
-            for row in rows:
-                if task_id and row['task_id'] == task_id:
-                    matched_id, conv, title = row['id'], row['conversation_id'], row['conversation_title']
-                    break
-                if p_hash and row['prompt_hash'] == p_hash and (not row['workdir'] or row['workdir'] == workdir):
-                    matched_id, conv, title = row['id'], row['conversation_id'], row['conversation_title']
-                    break
-                if row['workdir'] == workdir and row['lane'] == lane:
-                    matched_id, conv, title = row['id'], row['conversation_id'], row['conversation_title']
-                    break
-            if matched_id is not None:
-                db.execute('DELETE FROM pending_dispatches WHERE id=?', (matched_id,))
+            if len(rows) == 1:
+                conv = rows[0]['conversation_id']
+                db.execute('DELETE FROM pending_dispatches WHERE id=?', (rows[0]['id'],))
 
         if conv:
-            if not title:
-                hist = db.execute('SELECT title FROM conversation_history WHERE conversation_id=?', (conv,)).fetchone()
-                if hist:
-                    title = hist['title']
-            db.execute(
-                'INSERT OR REPLACE INTO run_links VALUES (?, ?, ?, ?, ?, ?)',
-                (run_dir, run_id, conv, title, workdir, float(req.get('created_at') or now)),
-            )
-            return conv
-    return ''
+            db.execute('INSERT INTO run_links VALUES (?, ?, ?, ?, ?, ?)',
+                       (run_dir, run_id, conv, '', workdir, float(req.get('created_at') or now)))
+        return conv
 
 
-def record_hook_post_tool_use(shared_state: Path, payload: dict) -> None:
-    """Fallback run attribution when PostToolUse fires right after codex_run/codex_start."""
-    record_conversation_focus(shared_state, payload)
-    call = payload.get('toolCall') or {}
-    if not isinstance(call, dict):
-        return
-    name = str(call.get('name') or '')
-    if not any(tok in name for tok in ('codex_run', 'codex_start', 'call_mcp_tool', 'run_command')):
-        return
-    conv = str(payload.get('conversationId') or '').strip()
-    if not conv:
-        return
-    runs_root = Path(shared_state) / 'runs'
-    if not runs_root.is_dir():
-        return
-    args = call.get('args') if isinstance(call.get('args'), dict) else {}
-    inner = args.get('Arguments') if name == 'call_mcp_tool' and isinstance(args.get('Arguments'), dict) else args
-    task_id = str(inner.get('task_id') or '')
-    workdir_key = path_normkey(str(inner.get('workdir') or payload.get('cwd') or ''))
-    now = time.time()
-    title = _extract_conv_title(payload)
+@dataclass(frozen=True)
+class PanelRun:
+    path: Path
+    request: dict
+    result: dict
+    conversation: str
+    workdir: str
+    thread_id: str
 
-    try:
-        candidates = sorted((p for p in runs_root.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime, reverse=True)[:12]
-    except OSError:
-        return
-    with _links_tx(shared_state) as db:
-        for rdir in candidates:
-            rdir_str = str(rdir.resolve())
-            if db.execute('SELECT 1 FROM run_links WHERE run_dir=?', (rdir_str,)).fetchone():
-                continue
-            req = safe_read_json(rdir / 'request.json')
-            if not isinstance(req, dict):
-                continue
-            created = float(req.get('created_at') or 0)
-            if now - created > 3650:
-                continue
-            if task_id and req.get('task_id') == task_id:
-                pass
-            elif workdir_key and path_normkey(req.get('workdir')) != workdir_key:
-                continue
-            elif now - created > 120:
-                continue
-            db.execute(
-                'INSERT OR REPLACE INTO run_links VALUES (?, ?, ?, ?, ?, ?)',
-                (rdir_str, str(req.get('run_id') or ''), conv, title, path_normkey(req.get('workdir')), created or now),
-            )
+    @property
+    def group(self) -> tuple[str, str, str]:
+        return self.conversation, self.workdir, self.thread_id.casefold() or path_normkey(str(self.path))
 
 
-def _detect_live_brain_conversation(shared_state: Path) -> tuple[str, float]:
-    """Infer current Antigravity conversation from brain transcripts when running in default home."""
-    default_state = (Path.home() / '.codex-subagent').expanduser().resolve()
-    brain = antigravity_brain_dir()
-    # Only scan ~/.gemini/antigravity/brain for production state or explicit override.
-    if brain is None or (not os.environ.get('ANTIGRAVITY_BRAIN_DIR') and Path(shared_state).resolve() != default_state):
-        return '', 0.0
-    if not brain.is_dir():
-        return '', 0.0
-    best_id, best_mtime = '', 0.0
-    try:
-        for conv_dir in brain.iterdir():
-            if not conv_dir.is_dir():
-                continue
-            tfile = conv_dir / '.system_generated' / 'logs' / 'transcript.jsonl'
-            if tfile.is_file():
-                mt = tfile.stat().st_mtime
-                if mt > best_mtime:
-                    best_mtime = mt
-                    best_id = conv_dir.name
-    except OSError:
-        return '', 0.0
-    return best_id, best_mtime
+def _within_workdir(workdir: str, root: str) -> bool:
+    return not root or bool(workdir and Path(workdir).is_relative_to(Path(root)))
 
 
-def detect_active_conversation(shared_state: Path, explicit: str = '') -> dict:
-    """Resolve the active Antigravity conversation ID and recent conversation list."""
-    if explicit and explicit.strip():
-        return {'conversation_id': explicit.strip(), 'source': 'explicit', 'title': '', 'known_conversations': []}
-
-    hook_conv, hook_title, hook_ts = '', '', 0.0
-    known: list[dict] = []
+def _load_panel_runs(shared_state: Path, *, conversation: str = '', workdir: str = '') -> list[PanelRun]:
+    """Join stored links to exact runner receipts without opening out-of-scope transcripts."""
+    root = (Path(shared_state) / 'runs').absolute()
+    links = {}
     try:
         with _links_ro(shared_state) as db:
             if db is not None:
-                row = db.execute('SELECT conversation_id, title, workspace, updated_at FROM conversation_focus WHERE id=1').fetchone()
-                if row:
-                    hook_conv = str(row['conversation_id'] or '')
-                    hook_title = str(row['title'] or '')
-                    hook_ts = float(row['updated_at'] or 0)
-                hist = db.execute(
-                    '''SELECT conversation_id, title, workspace, updated_at
-                       FROM conversation_history ORDER BY updated_at DESC LIMIT 20'''
-                ).fetchall()
-                known = [dict(r) for r in hist]
-    except sqlite3.Error:
-        pass
-
-    brain_conv, brain_ts = _detect_live_brain_conversation(shared_state)
-    if brain_conv and brain_ts > hook_ts + 2.0:
-        return {'conversation_id': brain_conv, 'source': 'brain_transcript', 'title': '', 'known_conversations': known}
-    if hook_conv:
-        return {'conversation_id': hook_conv, 'source': 'hook_focus', 'title': hook_title, 'known_conversations': known}
-    if brain_conv:
-        return {'conversation_id': brain_conv, 'source': 'brain_transcript', 'title': '', 'known_conversations': known}
-    return {'conversation_id': '', 'source': 'none', 'title': '', 'known_conversations': known}
-
-
-def _load_run_conversation_map(shared_state: Path) -> dict[str, tuple[str, str]]:
-    """Return norm_run_dir -> (conversation_id, conversation_title) from links + v2 project_runs."""
-    mapping: dict[str, tuple[str, str]] = {}
-    try:
-        with read_state(shared_state) as db:
-            if db is not None:
-                present = dispatch_tables(db)
-                if {'project_runs', 'projects'} <= present:
-                    rows = db.execute(
-                        '''SELECT pr.run_dir, p.conversation, p.title
-                           FROM project_runs pr JOIN projects p ON pr.project = p.key'''
-                    ).fetchall()
-                    for r in rows:
-                        if r['run_dir'] and r['conversation']:
-                            mapping[path_normkey(r['run_dir'])] = (str(r['conversation']), str(r['title'] or ''))
-    except sqlite3.Error:
+                rows = (db.execute('SELECT * FROM run_links WHERE conversation_id=?', (conversation,))
+                        if conversation else db.execute('SELECT * FROM run_links'))
+                for row in rows:
+                    linked_conv = panel_conversation_id(row['conversation_id'])
+                    if row['run_id'] and row['workdir'] and linked_conv:
+                        links[path_normkey(row['run_dir'])] = (str(row['run_id']), path_normkey(row['workdir']), linked_conv)
+    except (ValueError, OSError, RuntimeError, sqlite3.Error):
         pass
     try:
-        with _links_ro(shared_state) as db:
-            if db is not None:
-                for r in db.execute('SELECT run_dir, conversation_id, conversation_title FROM run_links').fetchall():
-                    if r['run_dir'] and r['conversation_id']:
-                        mapping[path_normkey(r['run_dir'])] = (str(r['conversation_id']), str(r['conversation_title'] or ''))
-    except sqlite3.Error:
-        pass
-    return mapping
+        candidates = (Path(path) for path in links) if conversation else root.iterdir()
+        found = []
+        for path in candidates:
+            try:
+                if path.parent != root:
+                    continue
+                path = plain_directory(path)
+                req_file, res_file = path / 'request.json', path / 'result.json'
+                if any(not f.is_file() or f.resolve() != f for f in (req_file, res_file)):
+                    continue
+                req = safe_read_json(req_file)
+                if not isinstance(req, dict):
+                    continue
+                actual_workdir = path_normkey(req.get('workdir'))
+                if not actual_workdir or not _within_workdir(actual_workdir, workdir):
+                    continue
+                res = safe_read_json(res_file)
+                if not isinstance(res, dict):
+                    continue
+                run_id = req.get('run_id')
+                if (not isinstance(run_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', run_id)
+                        or res.get('run_id') != run_id
+                        or path_normkey(req.get('run_dir')) != path_normkey(str(path))
+                        or ('run_dir' in res and path_normkey(res['run_dir']) != path_normkey(str(path)))):
+                    continue
+                link = links.get(path_normkey(str(path)))
+                owner = link[2] if link and link[:2] == (run_id, actual_workdir) else ''
+                if conversation and owner != conversation:
+                    continue
+                tid = res.get('thread_id') or req.get('resume') or ''
+                if not isinstance(tid, str) or not VALID_THREAD_ID.fullmatch(tid):
+                    tid = ''
+                found.append(PanelRun(path, req, res, owner, actual_workdir, tid))
+            except (ValueError, OSError, RuntimeError):
+                continue
+        return found
+    except OSError:
+        return []
+
+
+def panel_selection(shared_state: Path, *, scope='current', conversation_id='', workdir=None,
+                    run_dir=None, thread_id=None):
+    """Select a verified run and its own group, never an arbitrary thread or sibling run."""
+    conversation = panel_conversation_id(conversation_id)
+    scoped = scope != 'all'
+    if scoped and not conversation:
+        raise ValueError('explicit conversation required for current scope')
+    workspace = path_normkey(workdir)
+    records = _load_panel_runs(shared_state, conversation=conversation if scoped else '', workdir=workspace)
+    tid = (thread_id or '').strip()
+    locator = path_normkey(run_dir)
+    if not (locator or tid):
+        raise ValueError('detail requires an exact run_dir or thread_id')
+    matches = [row for row in records if (not locator or path_normkey(str(row.path)) == locator)
+               and (not tid or row.thread_id.casefold() == tid.casefold())]
+    if not matches or len({row.group for row in matches}) != 1:
+        raise ValueError('no uniquely matching run in this panel scope')
+    selected = max(matches, key=lambda row: to_epoch_seconds(row.request.get('created_at')) or 0)
+    related = [row for row in records if row.group == selected.group]
+    related.sort(key=lambda row: to_epoch_seconds(row.request.get('created_at')) or 0)
+    return selected, related, records
+
+
+def panel_followup_target(shared_state: Path, **fields) -> PanelRun:
+    """A physical thread cannot safely be followed up on behalf of two groups."""
+    selected, _, _ = panel_selection(shared_state, **fields)
+    tid = selected.thread_id.casefold()
+    if not tid or not selected.result.get('thread_id'):
+        raise ValueError('selected run has no confirmed Codex thread yet')
+    if any(row.thread_id.casefold() == tid and row.group != selected.group
+           for row in _load_panel_runs(shared_state)):
+        raise ValueError('this Codex thread spans multiple panel scopes; choose a dedicated thread')
+    return selected
 
 
 # ---------------------------------------------------------------------------
@@ -623,6 +597,29 @@ def _allowed_rollout_path(codex_home: Path, raw_path: str | None) -> Path | None
     return None
 
 
+def _desktop_sandbox(raw: str, workdir: str) -> str:
+    try:
+        policy = json.loads(raw)
+    except (TypeError, ValueError):
+        return ''
+    if not isinstance(policy, dict):
+        return ''
+    known = {'type', 'network_access', 'networkAccess', 'writable_roots', 'writableRoots',
+             'exclude_tmpdir_env_var', 'excludeTmpdirEnvVar', 'exclude_slash_tmp', 'excludeSlashTmp'}
+    if policy.keys() - known or any(policy.get(key, False) is not False for key in ('network_access', 'networkAccess')):
+        return ''
+    # Worktree, mode, and the absence of broader roots/network must be known.
+    # Opaque future SDK permissions are not treated as equivalent.
+    root = path_normkey(workdir)
+    for key in ('writable_roots', 'writableRoots'):
+        paths = policy.get(key, [])
+        if not isinstance(paths, list) or any(not isinstance(path, str) or
+                not Path(path).is_absolute() or not _within_workdir(path_normkey(path), root) for path in paths):
+            return ''
+    return {'read-only': 'read-only', 'readOnly': 'read-only',
+            'workspace-write': 'workspace-write', 'workspaceWrite': 'workspace-write'}.get(str(policy.get('type')), '')
+
+
 def _lookup_codex_metadata_by_threads(codex_home: Path, thread_ids: list[str]) -> dict[str, dict]:
     """Read-only lookup strictly for subagent thread_ids (never enumerates other desktop chats)."""
     unique = [tid for tid in dict.fromkeys(thread_ids) if tid and VALID_THREAD_ID.fullmatch(tid)]
@@ -640,9 +637,11 @@ def _lookup_codex_metadata_by_threads(codex_home: Path, thread_ids: list[str]) -
                 for prow in conn.execute('SELECT id, name FROM projects'):
                     project_by_id[str(prow['id'])] = str(prow['name'] or '')
             placeholders = ','.join('?' for _ in unique)
+            columns = {column['name'] for column in conn.execute('PRAGMA table_info(threads)')}
+            policy_column = 'sandbox_policy' if 'sandbox_policy' in columns else 'NULL AS sandbox_policy'
             rows = conn.execute(
                 f'''SELECT id, rollout_path, updated_at, updated_at_ms, created_at, created_at_ms,
-                           cwd, name, title, model, reasoning_effort, tokens_used, project_id, git_branch
+                           cwd, name, title, model, reasoning_effort, tokens_used, project_id, git_branch, {policy_column}
                     FROM threads WHERE id IN ({placeholders})''',
                 unique,
             ).fetchall()
@@ -660,6 +659,7 @@ def _lookup_codex_metadata_by_threads(codex_home: Path, thread_ids: list[str]) -
                     'project_id': str(row['project_id'] or ''),
                     'project_name': project_by_id.get(str(row['project_id'] or ''), ''),
                     'git_branch': str(row['git_branch'] or ''),
+                    'sandbox': _desktop_sandbox(row['sandbox_policy'], row['cwd']),
                     'rollout_path': rollout,
                     'updated_at': to_epoch_seconds(row['updated_at_ms']) or to_epoch_seconds(row['updated_at']) or 0.0,
                 }
@@ -818,41 +818,6 @@ def _lookup_queued_counts(codex_home: Path, thread_ids: list[str]) -> dict[str, 
     return counts
 
 
-def read_dispatch_queued_tickets(shared_state: Path, thread_id: str | None) -> list[dict]:
-    """Read pending FIFO queue entries from Antigravity's dispatch-v1.sqlite3 for a thread."""
-    if not thread_id or not VALID_THREAD_ID.fullmatch(thread_id):
-        return []
-    items: list[dict] = []
-    try:
-        with read_state(shared_state) as db:
-            if db is None or not {'tickets', 'run_records'} <= dispatch_tables(db):
-                return []
-            rows = db.execute(
-                '''SELECT t.run, t.lane, rr.dir
-                   FROM tickets t
-                   LEFT JOIN run_records rr ON rr.run_id = t.run
-                   WHERE LOWER(t.thread) = LOWER(?) AND t.active = 0
-                   ORDER BY t.seq ASC''',
-                (thread_id,),
-            ).fetchall()
-            for row in rows:
-                if not row['dir']:
-                    continue
-                rdir = Path(row['dir'])
-                prompt_text = clean_delegation_prompt(safe_read_text(rdir / 'prompt.md', max_bytes=4096))
-                req = safe_read_json(rdir / 'request.json', {})
-                items.append({
-                    'id': str(row['run']),
-                    'source': 'dispatch_queue',
-                    'source_label': '子 Agent 排班队列（不抢锁等待接力）',
-                    'text': clip_text(prompt_text or f"run={row['run']}", 2000),
-                    'created_at': float((req or {}).get('created_at') or time.time()),
-                })
-    except sqlite3.Error:
-        return []
-    return items
-
-
 def queue_codex_message(
     codex_home: Path,
     thread_id: str,
@@ -898,12 +863,12 @@ def queue_codex_message(
 def _parse_runner_events_turn(run_dir: Path, run_meta: dict, res: dict) -> dict:
     """Build one clean Harness turn dict directly from runner files (prompt, events, last-message)."""
     events_path = run_dir / 'events.jsonl'
-    lines = tail_lines(events_path, max_bytes=393286) if events_path.is_file() else []
-    prompt_raw = safe_read_text(run_dir / 'prompt.md', max_bytes=16384)
+    lines = tail_lines(events_path, max_bytes=393286) if events_path.is_file() and events_path.resolve() == events_path else []
+    prompt_raw = _read_owned_text(run_dir, 'prompt.md', max_bytes=16384)
     user_prompt = clean_delegation_prompt(prompt_raw)
     last_msg = str((res or {}).get('final_message') or '')
     if not last_msg:
-        last_msg = safe_read_text(run_dir / 'last-message.md', max_bytes=24576).strip()
+        last_msg = _read_owned_text(run_dir, 'last-message.md', max_bytes=24576).strip()
 
     steps_by_id: dict[str, dict] = {}
     steps_order: list[str] = []
@@ -1009,14 +974,31 @@ def _parse_runner_events_turn(run_dir: Path, run_meta: dict, res: dict) -> dict:
     # Hide reasoning summary once the reply is complete for a true Harness experience.
     reasoning_text = reasoning_parts[-1] if (active and not turn_done and reasoning_parts) or (active and not reply_text and reasoning_parts) else ''
 
-    workdir = run_meta.get('workdir') or ''
+    diff_stat = (res or {}).get('diff_stat')
+    if isinstance(diff_stat, dict) and diff_stat.get('source') == 'git_snapshots':
+        # Git snapshots report paths relative to the Git top-level, which may
+        # differ from the delegated workdir. Don't guess the base if it's missing.
+        base = normalize_fs_path(diff_stat.get('path_base'))
+    else:
+        base = normalize_fs_path(run_meta.get('workdir'))
     changed_files = []
-    for f in (run_meta.get('changed_files') or []):
-        full = str((Path(workdir) / f)) if workdir and not Path(f).is_absolute() else f
-        changed_files.append({'path': f, 'uri': file_uri(full)})
+    for name in run_meta.get('changed_files') or ():
+        if not isinstance(name, str) or not name.strip():
+            continue
+        path = Path(name)
+        uri = ''
+        if base and Path(base).is_absolute() and '..' not in path.parts:
+            try:
+                root = Path(base).resolve()
+                candidate = (root / path).resolve()
+                if candidate.is_relative_to(root):
+                    uri = file_uri(str(candidate))
+            except (OSError, ValueError, RuntimeError):
+                pass
+        changed_files.append({'path': name, 'uri': uri})
 
     return {
-        'id': run_meta['run_id'],
+        'id': run_meta['run_id'], 'run_id': run_meta['run_id'],
         'run_dir': str(run_dir),
         'source': 'antigravity',
         'trigger': 'exec',
@@ -1368,18 +1350,12 @@ def enrich_thread_with_desktop(
     if not thread_id or not VALID_THREAD_ID.fullmatch(thread_id):
         return out
     out['writer_lock'] = writer_lock_status(chome, thread_id)
-    out['queued_count'] = len(read_queued_messages(chome, thread_id)) + len(read_dispatch_queued_tickets(shared_state, thread_id))
+    out['queued_count'] = _lookup_queued_counts(chome, [thread_id]).get(thread_id, 0)
     meta = _lookup_codex_metadata_by_threads(chome, [thread_id]).get(thread_id)
-    if not meta:
-        return out
-    tail = _peek_rollout_tail(meta.get('rollout_path'))
-    desktop_ts = max(float(meta.get('updated_at') or 0.0), float(tail.get('latest_ts') or 0.0))
-    out['desktop_updated_at'] = desktop_ts
-    out['desktop_synced_ahead'] = bool(desktop_ts > baseline_updated_at + 2.0)
-    if tail.get('latest_prompt'):
-        out['desktop_latest_prompt'] = short_text(tail['latest_prompt'], 240)
-    if tail.get('latest_reply'):
-        out['desktop_latest_reply'] = short_text(tail['latest_reply'], 600)
+    if meta:
+        desktop_ts = float(meta.get('updated_at') or 0)
+        out['desktop_updated_at'] = desktop_ts
+        out['desktop_synced_ahead'] = desktop_ts > baseline_updated_at + 2
     return redact(out, additional=True)
 
 
@@ -1387,20 +1363,79 @@ def enrich_thread_with_desktop(
 # Subagent Snapshot & Detail Aggregators (Subagents ONLY, zero unrelated desktop chats)
 # ---------------------------------------------------------------------------
 
+def _review_row(record: PanelRun, status: str, *, file_limit: int = 25) -> dict:
+    """A receipt projection, with no model text, command arguments, or log output."""
+    req, res = record.request, record.result
+    verification = res.get('verification')
+    verification = verification if isinstance(verification, dict) else {}
+    checks = verification.get('checks')
+    checks = checks if isinstance(checks, list) else []
+    files = verification.get('required_files')
+    files = files if isinstance(files, list) else []
+    counts = dict.fromkeys(('passed', 'failed', 'not_run'), 0)
+    for check in checks:
+        if isinstance(check, dict) and isinstance(check.get('status'), str) and check['status'] in counts:
+            if check['status'] != 'passed' or (type(check.get('exit_code')) is int and check['exit_code'] == 0):
+                counts[check['status']] += 1
+    ver = verification.get('status')
+    if ver not in ('passed', 'failed', 'not_configured', 'not_run', 'running', 'timeout', 'cancelled'):
+        ver = 'unknown'
+    if ver == 'passed':
+        checks_passed = bool(checks) and counts['passed'] == len(checks)
+        files_passed = bool(files) and all(isinstance(file, dict) and file.get('status') == 'passed' for file in files)
+        schema_passed = req.get('structured_output') is True and bool(verification.get('scope'))
+        if not (checks_passed or files_passed or schema_passed) or (
+                (checks and not checks_passed) or (files and not files_passed)):
+            ver = 'unknown'
+
+    execution = res.get('execution')
+    execution = execution.get('status') if isinstance(execution, dict) else None
+    if execution not in ('queued', 'running', 'completed', 'failed', 'interrupted', 'thread_busy', 'status_unknown'):
+        execution = status if status in ('queued', 'running', 'lost', 'status_unknown') else 'unknown'
+    if status == 'lost' and execution in ('running', 'queued'):
+        execution = 'lost'
+    files_changed = res.get('changed_files')
+    relative = []
+    if isinstance(files_changed, list):
+        for raw in files_changed[:file_limit]:
+            if not isinstance(raw, str) or not raw or len(raw) > 256 or any(ord(c) < 32 for c in raw):
+                continue
+            clean = raw.replace('\\', '/')
+            if clean.startswith('/') or ':' in clean or '..' in clean.split('/'):
+                continue
+            relative.append(clean)
+    return {
+        'run_id': res['run_id'], 'lane': short_text(req.get('lane'), 64),
+        'execution_status': execution, 'verification_status': ver, 'checks': counts,
+        'changed_files': relative,
+        'pending_reconciliation': res.get('pending_reconciliation') is True,
+    }
+
+
+def _panel_bytes(row: dict) -> int:
+    return len(json.dumps(redact(row, additional=True), ensure_ascii=False).encode()) + 2
+
+
+def _review_projection(scope: str, owner: str, rows: list[dict]) -> dict:
+    projection = {
+        'schema_version': 1, 'scope': scope, 'binding': 'bound' if owner else 'unbound',
+        'runs': rows,
+    }
+    projection = redact(projection, additional=True)
+    encoded = json.dumps([owner, projection], sort_keys=True, ensure_ascii=False).encode()
+    return {**projection, 'revision': hashlib.sha256(encoded).hexdigest()[:24]}
+
+
 def _read_single_run(
-    run_dir: Path,
+    record: PanelRun,
     codex_home: Path,
     *,
     ticket_info: dict | None = None,
-    conv_link: tuple[str, str] = ('', ''),
     codex_meta: dict | None = None,
-) -> dict | None:
-    req = safe_read_json(run_dir / 'request.json')
-    res = safe_read_json(run_dir / 'result.json')
-    if not isinstance(res, dict) or not res.get('run_id'):
-        return None
-    req = req if isinstance(req, dict) else (res.get('request') if isinstance(res.get('request'), dict) else {})
-    prog = safe_read_json(run_dir / 'progress.json', {})
+) -> dict:
+    run_dir, req, res = record.path, record.request, record.result
+    progress_path = run_dir / 'progress.json'
+    prog = safe_read_json(progress_path, {}) if progress_path.resolve() == progress_path else {}
     if not isinstance(prog, dict):
         prog = {}
 
@@ -1411,79 +1446,57 @@ def _read_single_run(
         elif res.get('worker_pid'):
             from .cli import worker_alive
             from .processes import process_birth
-            alive = worker_alive(res.get('worker_pid'))
+            alive = worker_alive(res['worker_pid'])
             if alive and res.get('worker_birth'):
                 try:
                     alive = process_birth(res['worker_pid']) == res['worker_birth']
                 except OSError:
                     alive = None
             if alive is False:
-                latest = safe_read_json(run_dir / 'result.json', {})
-                if isinstance(latest, dict) and latest.get('status') in TERMINAL:
-                    res = latest
-                    status = str(res['status'])
-                else:
-                    status = 'lost'
+                status = 'lost'
 
-    created_at = float(req.get('created_at') or run_dir.stat().st_mtime)
-    duration_s = res.get('duration_s')
+    created_at = to_epoch_seconds(req.get('created_at')) or run_dir.stat().st_mtime
+    duration_s = res.get('duration_s') if type(res.get('duration_s')) in (float, int) else 0
     if status not in TERMINAL:
         duration_s = round(max(0.0, time.time() - created_at), 1)
-    thread_id = str(res.get('thread_id') or prog.get('thread_id') or req.get('resume') or '')
+    thread_id = record.thread_id
     merged_prog = res.get('progress') if isinstance(res.get('progress'), dict) else {}
-    phase = str(prog.get('phase') or merged_prog.get('phase') or status)
-    recent_action = str(prog.get('recent_action') or merged_prog.get('recent_action') or prog.get('detail') or '')
-    tool_count = int(prog.get('completed_tool_count') or merged_prog.get('completed_tool_count') or len(res.get('tool_calls') or ()))
+    phase = short_text(str(prog.get('phase') or merged_prog.get('phase') or status), 80)
+    recent_action = short_text(str(prog.get('recent_action') or merged_prog.get('recent_action') or prog.get('detail') or ''), 160)
+    reported_count = prog.get('completed_tool_count') or merged_prog.get('completed_tool_count')
+    tool_count = reported_count if type(reported_count) is int else 0
 
-    prompt_head = safe_read_text(run_dir / 'prompt.md', max_bytes=2048)
-    codex_name = (codex_meta or {}).get('name') or ''
-    display_title = extract_single_line_title(prompt_head, codex_name=codex_name, fallback_id=str(res.get('run_id')))
-    last_msg = str(res.get('final_message') or '') or safe_read_text(run_dir / 'last-message.md', max_bytes=1200)
+    prompt_head = _read_owned_text(run_dir, 'prompt.md', max_bytes=2048)
+    metadata = codex_meta or {}
+    display_title = extract_single_line_title(prompt_head, codex_name=metadata.get('name') or '', fallback_id=res['run_id'])
+    last_msg = str(res.get('final_message') or '') or _read_owned_text(run_dir, 'last-message.md', max_bytes=1200)
     ephemeral = bool(req.get('ephemeral'))
-    active = status not in TERMINAL
+    active = status not in TERMINAL and status in {'queued', 'running'}
     lock_state = writer_lock_status(codex_home, thread_id) if thread_id else 'unknown'
-    updated_at = float(prog.get('updated_at') or (created_at + float(duration_s or 0)))
-
-    conv_id = str(req.get('conversation_id') or conv_link[0] or '')
-    conv_title = str(conv_link[1] or '')
+    updated_at = to_epoch_seconds(prog.get('updated_at')) or created_at + float(duration_s)
 
     return {
-        'run_id': str(res.get('run_id')),
-        'run_dir': str(run_dir),
-        'display_title': display_title,
-        'prompt_title': extract_single_line_title(prompt_head, codex_name='', fallback_id=str(res.get('run_id'))),
-        'status': status,
-        'active': active,
+        'run_id': res['run_id'], 'run_dir': str(run_dir), 'display_title': display_title,
+        'prompt_title': extract_single_line_title(prompt_head, fallback_id=res['run_id']),
+        'status': status, 'active': active,
         'queued': bool(ticket_info and not ticket_info.get('active')),
-        'phase': phase,
-        'recent_action': recent_action,
-        'completed_tool_count': tool_count,
-        'dot_state': 'running' if active else 'none',
-        'dot_hint': '',
-        'thread_id': thread_id,
-        'lane': str(req.get('lane') or ''),
-        'workdir': normalize_fs_path(str(req.get('workdir') or '')),
-        'backend': str(req.get('backend') or 'cli'),
-        'model': str(req.get('model') or (codex_meta or {}).get('model') or ''),
-        'effort': str(req.get('effort') or (codex_meta or {}).get('reasoning_effort') or ''),
+        'cancel_requested': active and (run_dir / 'cancel.request').is_file(),
+        'phase': phase, 'recent_action': recent_action, 'completed_tool_count': tool_count,
+        'dot_state': 'running' if active else 'none', 'dot_hint': '',
+        'thread_id': thread_id, 'lane': short_text(req.get('lane'), 64), 'workdir': record.workdir,
+        'backend': str(req.get('backend') or 'cli'), 'model': str(req.get('model') or metadata.get('model') or ''),
+        'effort': str(req.get('effort') or metadata.get('reasoning_effort') or ''),
         'sandbox': str(req.get('sandbox') or ''),
-        'ephemeral': ephemeral,
-        'desktop_synced': bool(not ephemeral and thread_id),
-        'desktop_synced_ahead': False,
-        'project_name': str((codex_meta or {}).get('project_name') or ''),
-        'writer_lock': lock_state,
-        'queued_count': 0,
-        'run_count': 1,
-        'conversation_id': conv_id,
-        'conversation_ids': [conv_id] if conv_id else [],
-        'conversation_title': conv_title,
-        'created_at': created_at,
-        'updated_at': updated_at,
-        'duration_s': float(duration_s or 0),
-        'last_message_preview': short_text(last_msg, 220),
-        'changed_files': list(res.get('changed_files') or [])[:50],
-        'usage': res.get('usage') if isinstance(res.get('usage'), dict) else {},
-        'errors': list(res.get('errors') or [])[:10],
+        'ephemeral': ephemeral, 'desktop_synced': bool(metadata), 'desktop_synced_ahead': False,
+        'project_id': str(res.get('codex_project_id') or metadata.get('project_id') or ''),
+        'project_name': str(metadata.get('project_name') or ''), 'git_branch': str(metadata.get('git_branch') or ''),
+        'writer_lock': lock_state, 'queued_count': 0, 'run_count': 1,
+        'conversation_id': record.conversation,
+        'conversation_ids': [record.conversation] if record.conversation else [],
+        'conversation_title': '', 'created_at': created_at, 'updated_at': updated_at,
+        'duration_s': float(duration_s), 'last_message_preview': short_text(last_msg, 220),
+        'changed_files': (res['changed_files'][:50] if isinstance(res.get('changed_files'), list) else []),
+        'errors': (res['errors'][:10] if isinstance(res.get('errors'), list) else []),
     }
 
 
@@ -1514,428 +1527,195 @@ def collect_monitor_snapshot(
     search: str = '',
     limit: int = 40,
 ) -> dict:
-    """Collect deduplicated Antigravity Codex subagent sessions (current conversation or all)."""
+    """List explicit local scope and project short, exact per-run evidence."""
     chome = codex_home or codex_home_dir()
-    runs_root = Path(shared_state) / 'runs'
-    tickets_by_run: dict[str, dict] = {}
-    dispatch_queued_by_thread: dict[str, int] = {}
-    conv_map = _load_run_conversation_map(shared_state)
-    focus = detect_active_conversation(shared_state, explicit=conversation_id)
-    active_conv_id = focus['conversation_id']
     effective_scope = 'all' if scope == 'all' else 'current'
+    conversation = panel_conversation_id(conversation_id)
+    workspace = path_normkey(workdir)
+    records = (_load_panel_runs(shared_state, conversation=conversation if effective_scope == 'current' else '',
+                                workdir=workspace) if effective_scope == 'all' or conversation else [])
+    owner = conversation if conversation and any(row.conversation == conversation for row in records) else ''
 
-    try:
-        with read_state(shared_state) as db:
-            if db is not None and 'tickets' in dispatch_tables(db):
-                for row in db.execute('SELECT * FROM tickets ORDER BY seq'):
-                    tickets_by_run[str(row['run'])] = {
-                        'seq': row['seq'],
-                        'lane': row['lane'] or '',
-                        'thread': row['thread'] or '',
-                        'active': bool(row['active']),
-                        'reconcile': bool(row['reconcile']),
-                        'alive': ticket_alive(row),
-                    }
-                    if not row['active'] and row['thread']:
-                        tkey = str(row['thread']).casefold()
-                        dispatch_queued_by_thread[tkey] = dispatch_queued_by_thread.get(tkey, 0) + 1
-    except sqlite3.Error:
-        pass
-
-    candidate_dirs: list[Path] = []
-    if runs_root.is_dir():
+    tickets = {}
+    if records:
         try:
-            all_dirs = [p for p in runs_root.iterdir() if p.is_dir()]
-            all_dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-            candidate_dirs = all_dirs[: max(limit * 8, 250)]
-        except OSError:
-            candidate_dirs = []
+            with read_state(shared_state) as db:
+                if db is not None and 'tickets' in dispatch_tables(db):
+                    allowed_run_ids = {row.result['run_id'] for row in records}
+                    for row in db.execute('SELECT * FROM tickets'):
+                        if row['run'] in allowed_run_ids:
+                            tickets[row['run']] = {'active': bool(row['active']), 'alive': ticket_alive(row)}
+        except sqlite3.Error:
+            pass
 
-    raw_runs: list[dict] = []
-    thread_ids: list[str] = []
-    for rdir in candidate_dirs:
-        req_peek = safe_read_json(rdir / 'request.json', {})
-        res_peek = safe_read_json(rdir / 'result.json', {})
-        if isinstance(res_peek, dict):
-            tid = str(res_peek.get('thread_id') or (req_peek.get('resume') if isinstance(req_peek, dict) else '') or '')
-            if tid:
-                thread_ids.append(tid)
+    # Only an explicit unfiltered all view may show actual Desktop-only history.
+    # In a shared thread the source of a Desktop-only message cannot be assigned to one AG conversation.
+    desktop = {}
+    if effective_scope == 'all' and not workspace:
+        groups_by_thread = {}
+        for row in records:
+            if row.thread_id:
+                groups_by_thread.setdefault(row.thread_id, set()).add(row.group)
+        desktop = _lookup_codex_metadata_by_threads(chome, [tid for tid, groups in groups_by_thread.items()
+                                                            if len(groups) == 1])
+    counts_by_thread = _lookup_queued_counts(chome, list(desktop))
+    groups: dict[tuple[str, str, str], list[tuple[dict, PanelRun]]] = {}
+    order = lambda row: to_epoch_seconds(row.request.get('created_at')) or 0
+    for row in sorted(records, key=order, reverse=True)[:max(limit * 8, 250)]:
+        metadata = desktop.get(row.thread_id) or {}
+        if path_normkey(metadata.get('cwd')) != row.workdir:
+            metadata = {}
+        meta = _read_single_run(row, chome, ticket_info=tickets.get(row.result['run_id']), codex_meta=metadata)
+        groups.setdefault(row.group, []).append((meta, row))
 
-    codex_meta_map = _lookup_codex_metadata_by_threads(chome, thread_ids)
-    queued_counts_map = _lookup_queued_counts(chome, thread_ids)
-    workdir_key = path_normkey(workdir)
-    search_cf = search.strip().casefold()
-
-    for rdir in candidate_dirs:
-        res_peek = safe_read_json(rdir / 'result.json', {})
-        if not isinstance(res_peek, dict) or not res_peek.get('run_id'):
-            continue
-        rid = str(res_peek.get('run_id'))
-        req_peek = safe_read_json(rdir / 'request.json', {})
-        tid = str(res_peek.get('thread_id') or (req_peek.get('resume') if isinstance(req_peek, dict) else '') or '')
-        link = conv_map.get(path_normkey(str(rdir)), ('', ''))
-        item = _read_single_run(
-            rdir,
-            chome,
-            ticket_info=tickets_by_run.get(rid),
-            conv_link=link,
-            codex_meta=codex_meta_map.get(tid),
-        )
-        if item:
-            raw_runs.append(item)
-
-    if workdir_key:
-        filtered_ws = []
-        for item in raw_runs:
-            ikey = path_normkey(item['workdir'])
-            try:
-                if ikey == workdir_key or Path(ikey).is_relative_to(Path(workdir_key)):
-                    filtered_ws.append(item)
-            except OSError:
-                if ikey == workdir_key:
-                    filtered_ws.append(item)
-        raw_runs = filtered_ws
-
-    # Deduplicate / group runs belonging to the same Codex subagent thread_id (matches Codex Desktop 1 row = 1 thread).
-    groups: dict[str, list[dict]] = {}
-    group_order: list[str] = []
-    for item in raw_runs:
-        gkey = item['thread_id'] or item['run_dir']
-        if gkey not in groups:
-            groups[gkey] = []
-            group_order.append(gkey)
-        groups[gkey].append(item)
-
-    sessions: list[dict] = []
-    for gkey in group_order:
-        items = groups[gkey]
-        # Prefer active run, else newest run by (updated_at, created_at).
-        items_sorted = sorted(items, key=lambda r: (1 if r['active'] else 0, r['updated_at'], r['created_at']), reverse=True)
-        rep = dict(items_sorted[0])
-        conv_ids: list[str] = []
-        for it in sorted(items, key=lambda r: r['created_at'], reverse=True):
-            cid = it.get('conversation_id') or ''
-            if cid and cid not in conv_ids:
-                conv_ids.append(cid)
-        rep['conversation_ids'] = conv_ids
-        rep['conversation_id'] = conv_ids[0] if conv_ids else ''
-        rep['run_count'] = len(items)
-        rep['active'] = any(it['active'] for it in items)
-        rep['created_at'] = min(it['created_at'] for it in items)
-
-        tid = rep.get('thread_id') or ''
-        cmeta = codex_meta_map.get(tid) or {}
-        if cmeta.get('name'):
-            rep['display_title'] = cmeta['name']
-        else:
-            rich = next((it['prompt_title'] for it in items_sorted if len(it.get('prompt_title') or '') >= 4), '')
-            rep['display_title'] = rich or rep['display_title']
-
-        streaming_desktop = False
-        if tid and cmeta:
-            q_cnt = queued_counts_map.get(tid, 0) + dispatch_queued_by_thread.get(tid.casefold(), 0)
-            rep['queued_count'] = q_cnt
-            c_updated = float(cmeta.get('updated_at') or 0.0)
-            if c_updated > rep['updated_at'] + 2.0 or rep['status'] not in ('ok', 'running', 'queued'):
-                tail = _peek_rollout_tail(cmeta.get('rollout_path'))
-                tail_ts = max(c_updated, float(tail.get('latest_ts') or 0.0))
-                if tail_ts > rep['updated_at'] + 2.0:
+    sessions = []
+    for members in groups.values():
+        members.sort(key=lambda pair: (pair[0]['active'], pair[0]['updated_at']), reverse=True)
+        rep = dict(members[0][0])
+        rep['run_count'] = len(members)
+        rep['created_at'] = min(meta['created_at'] for meta, _ in members)
+        rep['queued_count'] = sum(meta['queued'] for meta, _ in members)
+        desktop_meta = desktop.get(rep['thread_id']) or {}
+        streaming = False
+        if rep['desktop_synced']:
+            rep['queued_count'] += counts_by_thread.get(rep['thread_id'], 0)
+            if float(desktop_meta.get('updated_at') or 0) > rep['updated_at'] + 2:
+                tail = _peek_rollout_tail(desktop_meta.get('rollout_path'))
+                tail_ts = float(tail.get('latest_ts') or 0)
+                if tail_ts > rep['updated_at'] + 2:
                     rep['desktop_synced_ahead'] = True
-                    rep['updated_at'] = max(rep['updated_at'], tail_ts)
-                    if tail.get('latest_reply'):
-                        rep['last_message_preview'] = short_text(tail['latest_reply'], 220)
-                    if tail.get('latest_completed') and not rep['active']:
-                        rep['status'] = 'cancelled' if tail.get('latest_aborted') else 'ok'
-                streaming_desktop = bool(tail.get('is_actively_streaming'))
-                if streaming_desktop:
-                    rep['status'] = 'running'
+                    rep['desktop_updated_at'] = tail_ts
+                    streaming = bool(tail.get('is_actively_streaming'))
+        rep['desktop_active'] = streaming
+        rep['dot_state'], rep['dot_hint'] = _compute_session_dot(rep, streaming_desktop=streaming)
+        sessions.append((rep, members))
 
-        rep['dot_state'], rep['dot_hint'] = _compute_session_dot(rep, streaming_desktop=streaming_desktop)
-        sessions.append(rep)
-
-    total_all = len(sessions)
-    current_sessions = [s for s in sessions if active_conv_id and active_conv_id in (s.get('conversation_ids') or ())]
-    scoped_runs = sessions if effective_scope == 'all' else current_sessions
-
-    if search_cf:
-        scoped_runs = [
-            r for r in scoped_runs
-            if search_cf in ' '.join([
-                r['display_title'], r['thread_id'], r['run_id'], r['lane'],
-                r['workdir'], r['last_message_preview'], r['status'],
-            ]).casefold()
-        ]
-
-    scoped_runs.sort(key=lambda r: (0 if r['active'] else 1, -r['updated_at'], -r['created_at']))
-    scoped_runs = scoped_runs[:limit]
-
+    wanted = search.strip().casefold()
+    matching = [(rep, members) for rep, members in sessions if not wanted or wanted in
+                ' '.join(str(rep[key]) for key in ('display_title', 'thread_id', 'run_id', 'lane',
+                                                  'workdir', 'last_message_preview', 'status')).casefold()]
+    matching.sort(key=lambda pair: (not pair[0]['active'], -pair[0]['updated_at']))
+    shown, review, older = [], [], []
+    budget = 61 * 1024  # Leave room for the snapshot header and structured envelope.
+    for rep, members in matching[:limit]:
+        summary = {key: value for key, value in rep.items()
+                   if key not in {'changed_files', 'errors', 'last_message_preview', 'prompt_title'}}
+        proof = _review_row(members[0][1], rep['status'], file_limit=5)
+        size = _panel_bytes(summary) + _panel_bytes(proof)
+        if size > budget:
+            break
+        budget -= size
+        shown.append(summary)
+        review.append(proof)
+        older.extend(members[1:])
+    # Keep head receipts ahead of older attempts without bloating the first response.
+    for meta, row in older[:max(0, max(limit, 40) - len(review))]:
+        proof = _review_row(row, meta['status'], file_limit=5)
+        size = _panel_bytes(proof)
+        if size > budget:
+            break
+        budget -= size
+        review.append(proof)
     snapshot = {
-        'generated_at': time.time(),
-        'state_dir': str(shared_state),
-        'codex_home': str(chome),
-        'scope': effective_scope,
-        'active_conversation_id': active_conv_id,
-        'active_conversation_title': focus.get('title') or '',
-        'active_conversation_source': focus.get('source') or 'none',
-        'known_conversations': focus.get('known_conversations') or [],
-        'desktop_sync_available': (chome / 'state_5.sqlite').is_file(),
+        'generated_at': time.time(), 'scope': effective_scope,
+        'active_conversation_id': owner, 'active_conversation_title': '',
+        'active_conversation_source': 'explicit' if owner else 'none', 'known_conversations': [],
+        'desktop_sync_available': bool(desktop),
         'counts': {
-            'active_runs': sum(1 for r in scoped_runs if r['active']),
-            'current_subagents': len(current_sessions),
-            'all_subagents': total_all,
-            'visible_subagents': len(scoped_runs),
-            'desktop_synced': sum(1 for r in scoped_runs if r['desktop_synced']),
+            'active_runs': sum(row['active'] for row in shown),
+            'current_subagents': sum(rep['conversation_id'] == owner for rep, _ in sessions) if owner else 0,
+            'all_subagents': len(sessions) if effective_scope == 'all' else 0,
+            'visible_subagents': len(shown),
+            'desktop_synced': sum(row['desktop_synced'] for row in shown),
         },
-        'runs': scoped_runs,
+        'has_more': len(matching) > len(shown) or len(records) > max(limit * 8, 250),
+        'runs': shown, 'review': _review_projection(effective_scope, owner, review[:max(limit, 40)]),
     }
+    if effective_scope == 'current':
+        note = latest_push_note(shared_state, conversation, workspace)
+        if note:
+            snapshot['push_note'] = note  # never binds or authorizes a Codex run
     return redact(snapshot, additional=True)
-
-
-def _merge_runs_and_rollout(
-    related_dirs: list[Path],
-    chome: Path,
-    *,
-    conv_map: dict,
-    codex_meta: dict,
-    rollout_turns: list[dict],
-    rollout_mtime: float,
-    lock_state: str,
-) -> tuple[list[dict], dict | None, dict | None]:
-    """Merge runner turns with full Codex rollout history chronologically without duplication."""
-    run_turns: list[dict] = []
-    latest_run_meta: dict | None = None
-    latest_res: dict | None = None
-    for rdir in related_dirs:
-        res = safe_read_json(rdir / 'result.json', {})
-        if not isinstance(res, dict) or not res.get('run_id'):
-            continue
-        link = conv_map.get(path_normkey(str(rdir)), ('', ''))
-        rmeta = _read_single_run(rdir, chome, conv_link=link, codex_meta=codex_meta)
-        if not rmeta:
-            continue
-        latest_run_meta = rmeta
-        latest_res = res
-        run_turns.append(_parse_runner_events_turn(rdir, rmeta, res))
-
-    if not rollout_turns:
-        run_turns.sort(key=lambda t: float(t.get('prompt_timestamp') or 0))
-        return run_turns, latest_run_meta, latest_res
-
-    matched_rollouts: set[int] = set()
-    matched_runs: set[int] = set()
-
-    # Pass 1: exact/prefix prompt match + near creation timestamp.
-    for ri, rturn in enumerate(run_turns):
-        rkey = _prompt_match_key(rturn.get('user_prompt'))
-        rts = float(rturn.get('created_at') or 0)
-        for j, cturn in enumerate(rollout_turns):
-            if j in matched_rollouts:
-                continue
-            ckey = _prompt_match_key(cturn.get('user_prompt'))
-            cts = float(cturn.get('started_at') or 0)
-            if rkey and ckey and (rkey == ckey or rkey.startswith(ckey[:20]) or ckey.startswith(rkey[:20])):
-                if not cts or not rts or abs(cts - rts) <= 300:
-                    matched_runs.add(ri)
-                    matched_rollouts.add(j)
-                    rturn['_rollout_idx'] = j
-                    break
-
-    # Pass 2: fallback timing / synthetic promptless rollout match.
-    for ri, rturn in enumerate(run_turns):
-        if ri in matched_runs:
-            continue
-        rts = float(rturn.get('created_at') or 0)
-        for j, cturn in enumerate(rollout_turns):
-            if j in matched_rollouts:
-                continue
-            cts = float(cturn.get('started_at') or 0)
-            if not cturn.get('user_prompt'):
-                # Synthetic minimal rollout in test fixtures without UserMessage -> attach to active or newest run.
-                if rturn.get('active') or ri == len(run_turns) - 1:
-                    matched_runs.add(ri)
-                    matched_rollouts.add(j)
-                    rturn['_rollout_idx'] = j
-                    break
-            elif cturn.get('trigger') == 'exec' and cts and rts and -10 <= (cts - rts) <= 120:
-                matched_runs.add(ri)
-                matched_rollouts.add(j)
-                rturn['_rollout_idx'] = j
-                break
-
-    merged: list[dict] = []
-    any_run_active = any(r.get('active') for r in run_turns)
-
-    for rturn in run_turns:
-        j = rturn.pop('_rollout_idx', None)
-        if j is not None:
-            cturn = rollout_turns[j]
-            if not rturn['steps'] and cturn['steps']:
-                rturn['steps'] = cturn['steps']
-            if cturn['assistant_reply']:
-                if not rturn['assistant_reply'] or (rturn['status'] != 'ok' and cturn['completed']):
-                    rturn['assistant_reply'] = clip_text(cturn['assistant_reply'], 16000)
-            if cturn['completed'] and cturn['assistant_reply'] and not cturn['aborted'] and not rturn['active']:
-                rturn['status'] = 'ok'
-            if rturn['active'] and not cturn['completed'] and not rturn['reasoning'] and cturn['reasoning']:
-                rturn['reasoning'] = cturn['reasoning']
-            if cturn['completed'] or not rturn['active']:
-                rturn['reasoning'] = ''
-        merged.append(rturn)
-
-    latest_dir_str = latest_run_meta['run_dir'] if latest_run_meta else ''
-    for j, cturn in enumerate(rollout_turns):
-        if j in matched_rollouts:
-            continue
-        if not cturn.get('user_prompt') and not cturn.get('assistant_reply') and not cturn.get('steps'):
-            continue
-        is_live_desktop = (
-            not cturn['completed']
-            and j == len(rollout_turns) - 1
-            and not any_run_active
-            and (time.time() - rollout_mtime < 120 if rollout_mtime else lock_state == 'locked')
-        )
-        merged.append({
-            'id': f"rollout:{cturn['turn_id'] or j}",
-            'run_dir': latest_dir_str,
-            'source': 'desktop',
-            'trigger': cturn.get('trigger') or 'composer',
-            'lane': '',
-            'status': 'running' if is_live_desktop else ('cancelled' if cturn.get('aborted') else ('ok' if cturn.get('completed') else 'incomplete')),
-            'active': is_live_desktop,
-            'user_prompt': clip_text(cturn.get('user_prompt'), 12000),
-            'prompt_timestamp': cturn.get('started_at'),
-            'steps': (cturn.get('steps') or [])[-60:],
-            'reasoning': cturn.get('reasoning', '') if is_live_desktop else '',
-            'assistant_reply': clip_text(cturn.get('assistant_reply'), 16000),
-            'reply_timestamp': cturn.get('completed_at') or cturn.get('started_at'),
-            'changed_files': [],
-            'verification': None,
-            'errors': (cturn.get('errors') or [])[:8],
-        })
-
-    merged.sort(key=lambda t: float(t.get('prompt_timestamp') or 0))
-    return merged, latest_run_meta, latest_res
 
 
 def read_session_detail(
     shared_state: Path,
     *,
     codex_home: Path | None = None,
+    scope: str = 'current',
+    conversation_id: str = '',
+    workdir: str | None = None,
     run_dir: str | None = None,
     thread_id: str | None = None,
 ) -> dict:
-    """Build full Codex-Desktop-style Harness detail including all subsequent Desktop turns and queues."""
-    if not (run_dir and str(run_dir).strip()) and not (thread_id and str(thread_id).strip()):
-        raise ValueError('detail requires run_dir or thread_id')
+    """Return the exact selected run and only its own attempt history."""
+    selected, related, records = panel_selection(
+        shared_state, scope=scope, conversation_id=conversation_id, workdir=workdir,
+        run_dir=run_dir, thread_id=thread_id,
+    )
     chome = codex_home or codex_home_dir()
-    runs_root = (Path(shared_state) / 'runs').resolve()
-    conv_map = _load_run_conversation_map(shared_state)
+    tid = selected.thread_id
+    # Desktop-only messages have no AG owner. Do not read them in a scoped view
+    # or when the physical thread maps to more than one logical group.
+    desktop_meta = {}
+    thread_shared = any(row.thread_id.casefold() == tid.casefold() and row.group != selected.group
+                        for row in records) if tid else False
+    if scope == 'all' and not workdir and tid and not thread_shared:
+        candidate = _lookup_codex_metadata_by_threads(chome, [tid]).get(tid) or {}
+        if path_normkey(candidate.get('cwd')) == selected.workdir:
+            desktop_meta = candidate
 
-    selected_dir: Path | None = None
-    if run_dir and str(run_dir).strip():
-        cand = plain_directory(Path(run_dir).absolute())
-        if cand.parent != runs_root:
-            raise ValueError('run_dir must stay inside the configured shared runs directory')
-        if not (cand / 'result.json').is_file():
-            raise ValueError('missing result.json in run_dir')
-        selected_dir = cand
-        res0 = safe_read_json(cand / 'result.json', {})
-        req0 = safe_read_json(cand / 'request.json', {})
-        if not thread_id:
-            thread_id = str((res0 or {}).get('thread_id') or (req0 or {}).get('resume') or '')
+    run = _read_single_run(selected, chome, codex_meta=desktop_meta)
+    turns = []
+    seen_turns = set()
+    for row in related:
+        row_meta = run if row.path == selected.path else _read_single_run(row, chome, codex_meta=desktop_meta)
+        turns.append(_parse_runner_events_turn(row.path, row_meta, row.result))
+        if row.result.get('turn_id'):
+            seen_turns.add(row.result['turn_id'])
+    if desktop_meta:
+        for turn in _parse_rollout_history(desktop_meta.get('rollout_path')):
+            turn_id = turn.get('turn_id')
+            if (not turn_id or turn_id in seen_turns or turn.get('trigger') == 'exec'
+                    or not (turn.get('trigger') or turn.get('user_prompt'))):
+                continue
+            turns.append({
+                'id': f'rollout:{turn_id}', 'source': 'desktop',
+                'trigger': turn.get('trigger') or 'composer', 'lane': '',
+                'status': ('cancelled' if turn.get('aborted') else 'ok' if turn.get('completed') else 'incomplete'),
+                'active': False, 'user_prompt': clip_text(turn.get('user_prompt'), 12000),
+                'prompt_timestamp': turn.get('started_at'), 'steps': (turn.get('steps') or [])[-60:],
+                'reasoning': '', 'assistant_reply': clip_text(turn.get('assistant_reply'), 16000),
+                'reply_timestamp': turn.get('completed_at') or turn.get('started_at'),
+                'changed_files': [], 'verification': None, 'errors': (turn.get('errors') or [])[:8],
+            })
+    turns.sort(key=lambda turn: float(turn.get('prompt_timestamp') or 0))
+    selected_turn = next(turn for turn in turns if turn.get('run_id') == selected.result['run_id'])
+    queued_items = read_queued_messages(chome, tid) if desktop_meta else []
+    run['queued_count'] = len(queued_items)
+    if thread_shared:
+        run['followup_blocker'] = 'shared_thread'
+    elif not tid or not selected.result.get('thread_id'):
+        run['followup_blocker'] = 'thread_unknown'
+    elif run['sandbox'] not in {'read-only', 'workspace-write'}:
+        run['followup_blocker'] = 'permissions_unknown'
+    run['run_count'] = len(related)
+    run['total_turns'] = len(turns)
+    if desktop_meta and turns:
+        last = turns[-1]
+        last_time = float(last.get('reply_timestamp') or last.get('prompt_timestamp') or 0)
+        run['desktop_synced_ahead'] = last.get('source') == 'desktop' and last_time > run['updated_at'] + 2
+    run['dot_state'], run['dot_hint'] = _compute_session_dot(run)
 
-    if thread_id and not VALID_THREAD_ID.fullmatch(thread_id):
-        raise ValueError('invalid thread_id format')
-
-    # Gather all chronological runs belonging to this subagent thread
-    related_dirs: list[Path] = []
-    if thread_id and runs_root.is_dir():
-        try:
-            for p in sorted((d for d in runs_root.iterdir() if d.is_dir()), key=lambda d: d.stat().st_mtime):
-                r_res = safe_read_json(p / 'result.json', {})
-                r_req = safe_read_json(p / 'request.json', {})
-                tid = str((r_res or {}).get('thread_id') or (r_req or {}).get('resume') or '')
-                if tid == thread_id:
-                    related_dirs.append(p.resolve())
-        except OSError:
-            pass
-    if selected_dir and selected_dir not in related_dirs:
-        related_dirs.append(selected_dir)
-
-    if not related_dirs:
-        raise ValueError('no matching subagent run directory found')
-
-    codex_meta_map = _lookup_codex_metadata_by_threads(chome, [thread_id] if thread_id else [])
-    codex_meta = codex_meta_map.get(thread_id or '', {})
-    rollout_path = codex_meta.get('rollout_path')
-    rollout_turns = _parse_rollout_history(rollout_path)
-    try:
-        rollout_mtime = rollout_path.stat().st_mtime if rollout_path and rollout_path.is_file() else 0.0
-    except OSError:
-        rollout_mtime = 0.0
-    lock_state = writer_lock_status(chome, thread_id) if thread_id else 'unknown'
-
-    turns, latest_run_meta, latest_res = _merge_runs_and_rollout(
-        related_dirs,
-        chome,
-        conv_map=conv_map,
-        codex_meta=codex_meta,
-        rollout_turns=rollout_turns,
-        rollout_mtime=rollout_mtime,
-        lock_state=lock_state,
-    )
-    if not latest_run_meta:
-        raise ValueError('run directory has no readable result')
-
-    queued_items = read_queued_messages(chome, thread_id) + read_dispatch_queued_tickets(shared_state, thread_id)
-    queued_items.sort(key=lambda x: float(x.get('created_at') or 0))
-    latest_run_meta['queued_count'] = len(queued_items)
-    latest_run_meta['run_count'] = len(related_dirs)
-    latest_run_meta['total_turns'] = len(turns)
-    if turns:
-        last_t = turns[-1]
-        latest_ts = float(last_t.get('reply_timestamp') or last_t.get('prompt_timestamp') or 0)
-        if last_t.get('source') == 'desktop' and latest_ts > latest_run_meta['updated_at'] + 2.0:
-            latest_run_meta['desktop_synced_ahead'] = True
-            latest_run_meta['updated_at'] = max(latest_run_meta['updated_at'], latest_ts)
-            if not latest_run_meta['active']:
-                latest_run_meta['status'] = last_t.get('status') or 'ok'
-        if last_t.get('active') and last_t.get('source') == 'desktop':
-            latest_run_meta['active'] = True
-            latest_run_meta['status'] = 'running'
-    latest_run_meta['dot_state'], latest_run_meta['dot_hint'] = _compute_session_dot(
-        latest_run_meta,
-        streaming_desktop=bool(turns and turns[-1].get('active') and turns[-1].get('source') == 'desktop'),
-    )
-
-    latest_dir = Path(latest_run_meta['run_dir'])
-    run_artifacts = []
-    for fname in ('last-message.md', 'prompt.md', 'stderr.log', 'cli-stderr.log', 'result.json'):
-        fpath = latest_dir / fname
-        if fpath.is_file():
-            run_artifacts.append({'name': fname, 'uri': file_uri(str(fpath))})
-
-    changed_files = []
-    seen_files = set()
-    for t in turns:
-        for cf in t.get('changed_files') or ():
-            if cf['path'] not in seen_files:
-                seen_files.add(cf['path'])
-                changed_files.append(cf)
-
-    detail = {
-        'generated_at': time.time(),
-        'run': latest_run_meta,
-        'turns': turns,
-        'queued_items': queued_items,
-        'children': codex_meta.get('children') or [],
-        'changed_files': changed_files,
-        'diff_stat': (latest_res or {}).get('diff_stat'),
-        'verification': (latest_res or {}).get('verification'),
-        'run_artifacts': run_artifacts,
-        'resume_command': f'codex exec resume {thread_id}' if thread_id else '',
-    }
-    return redact(detail, additional=True)
+    return redact({
+        'generated_at': time.time(), 'run': run, 'turns': turns, 'queued_items': queued_items,
+        'children': desktop_meta.get('children') or [],
+        'changed_files': selected_turn['changed_files'],
+        'diff_stat': selected.result.get('diff_stat'),
+        'verification': selected_turn['verification'],
+        'resume_command': f'codex exec resume {tid}' if tid and scope == 'all' and not workdir and not thread_shared else '',
+        'review': _review_projection(scope, selected.conversation, [_review_row(selected, run['status'])]),
+    }, additional=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1987,22 +1767,17 @@ def render_monitor_html(plugin_root: Path | None = None) -> str:
 
 
 def format_panel_summary_text(snapshot: dict) -> str:
-    """Render concise plain-text fallback summary for CLI and non-UI hosts."""
-    counts = snapshot.get('counts', {})
-    scope_label = '全部 Antigravity 子 Agent' if snapshot.get('scope') == 'all' else '当前 Antigravity 会话子 Agent'
-    conv = snapshot.get('active_conversation_id') or '未锁定'
-    lines = [
-        f"Codex 子 Agent 监控 [{scope_label}]（运行中 {counts.get('active_runs', 0)} · 当前会话 {counts.get('current_subagents', 0)} · 全部子 Agent {counts.get('all_subagents', 0)}）",
-        f"当前 Antigravity 会话: {conv} · 桌面端同步库: {'已连接只读' if snapshot.get('desktop_sync_available') else '未检测到'}",
-    ]
-    runs = snapshot.get('runs') or []
-    if not runs:
-        lines.append('（当前范围内暂无 Codex 子 Agent；如需查看全部历史子 Agent，可在侧边栏手动开启『显示全部』）')
-    else:
-        lines.append('\n子 Agent 列表：')
-        for r in runs[:12]:
-            lane = f"[{r['lane']}] " if r.get('lane') else ''
-            tid = f" · thread={r['thread_id'][:8]}" if r.get('thread_id') else ''
-            ahead = ' · 桌面端有新对话' if r.get('desktop_synced_ahead') else ''
-            lines.append(f"- {r['status']} {lane}{r.get('display_title', '')} ({r.get('run_count', 1)}轮/{r.get('duration_s', 0)}s{tid}{ahead})")
+    """Plain-text fallback keeps runner execution separate from checks."""
+    rows = snapshot.get('runs') or []
+    view = '全部子任务' if snapshot.get('scope') == 'all' else '当前会话'
+    if view == '当前会话' and not snapshot.get('active_conversation_id'):
+        return 'Codex 子任务：尚未绑定当前会话。可在面板里手动查看全部。'
+    lines = [f'Codex 子任务 [{view}] · {len(rows)} 项']
+    receipts = {row['run_id']: row for row in (snapshot.get('review') or {}).get('runs', [])}
+    labels = {'passed': '已配置检查通过', 'failed': '检查失败', 'not_configured': '未配置验收',
+              'not_run': '验收未运行', 'running': '验收进行中', 'timeout': '验收超时', 'cancelled': '验收取消'}
+    for row in rows[:12]:
+        receipt = receipts.get(row['run_id'], {})
+        verification = labels.get(receipt.get('verification_status'), '验收未知')
+        lines.append(f"- {row['status']} · {verification} · {row.get('display_title', '')}")
     return '\n'.join(lines)

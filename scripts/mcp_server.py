@@ -2,6 +2,8 @@
 """Local MCP stdio transport for the standard-library Codex runner."""
 from concurrent.futures import ThreadPoolExecutor
 import json
+import uuid
+import re
 import logging
 from pathlib import Path
 import sqlite3
@@ -11,15 +13,16 @@ import time
 
 sys.dont_write_bytecode = True
 from runner import VERSION, cli
-from runner.dispatch import list_threads, read_state, state_dir, tables as dispatch_tables
+from runner.dispatch import list_threads, read_state, receipt_path, state_dir, tables as dispatch_tables
 from runner.monitor import (
     _lookup_codex_metadata_by_threads,
     codex_home_dir,
     collect_monitor_snapshot,
-    detect_active_conversation,
     enrich_thread_with_desktop,
     format_panel_summary_text,
-    normalize_fs_path,
+    panel_conversation_id,
+    panel_followup_target,
+    path_normkey,
     queue_codex_message,
     read_session_detail,
     render_monitor_html,
@@ -67,11 +70,13 @@ PANEL_FIELDS = {
     'search': OPTIONAL_STRING,
     'limit': integer(1, 100),
 }
+PANEL_LAUNCH_FIELDS = {**PANEL_FIELDS, 'scope': choice(('current',))}
 PANEL_DATA_FIELDS = {
     'action': choice(('snapshot', 'detail')),
     **PANEL_FIELDS,
 }
 PANEL_SEND_FIELDS = {
+    'scope': PANEL_FIELDS['scope'],
     'prompt': STRING,
     'thread_id': OPTIONAL_STRING,
     'run_dir': OPTIONAL_STRING,
@@ -114,6 +119,8 @@ TOOLS = {tool['name']: tool for tool in (
     definition('codex_run', '同步执行 Codex 任务，返回验收回执。', RUN_FIELDS, ('workdir', 'task')),
     definition('codex_start', '后台派发 Codex 任务，返回接单回执。', RUN_FIELDS, ('workdir', 'task')),
     definition('codex_wait', '有界等待。超时后原任务继续运行。', {**RUN_PATH, 'timeout': integer(0, 300)}, RUN_PATH, True),
+    definition('codex_receipt', 'Read admission and status for one known run ID; no launches, paths, or conversation content.',
+               {'run_id': STRING}, ('run_id',), readonly=True),
     definition('codex_status', '查询运行状态和进度。', RUN_PATH, RUN_PATH, True),
     definition('codex_cancel', '请求取消指定运行并保留进度。', RUN_PATH, RUN_PATH, meta=APP_VISIBLE_META),
     definition('codex_list_threads', '列出已登记的 Codex 线程。', {'workdir': STRING, 'limit': integer(1, 1000)}, readonly=True),
@@ -123,9 +130,9 @@ TOOLS = {tool['name']: tool for tool in (
                 **dict.fromkeys(FIELDS, STRINGS), 'max_continuations': integer(0, 10000)},
                ('action', 'conversation_id')),
     definition('codex_config', '只读查询生效配置。', {}, readonly=True),
-    definition('codex_panel', '打开 Codex 子 Agent 监控侧边栏（默认仅显示当前 Antigravity 会话子 Agent，支持手动切换全部）。', PANEL_FIELDS, readonly=True, meta=PANEL_META),
+    definition('codex_panel', '打开 Codex 子 Agent 监控侧边栏（默认仅显示当前 Antigravity 会话子 Agent，支持手动切换全部）。', PANEL_LAUNCH_FIELDS, readonly=True, meta=PANEL_META),
     definition('codex_panel_data', '仅供监控面板 UI 轮询读取子 Agent 实时状态与 Harness 会话详情。', PANEL_DATA_FIELDS, ('action',), readonly=True, meta=PANEL_DATA_META),
-    definition('codex_panel_send', '仅供监控面板底栏输入框在不抢锁的前提下介入子 Agent 会话。', PANEL_SEND_FIELDS, ('prompt',), readonly=False, meta=PANEL_DATA_META),
+    definition('codex_panel_send', '仅供监控面板底栏输入框在不抢锁的前提下介入子 Agent 会话。', PANEL_SEND_FIELDS, ('prompt', 'run_dir', 'thread_id'), readonly=False, meta=PANEL_DATA_META),
 )}
 
 
@@ -168,6 +175,38 @@ def shared_run(raw, shared):
     return run
 
 
+def read_receipt(shared, run_id):
+    if not re.fullmatch(r'[a-f0-9]{32}', run_id):
+        raise ValueError('provide the full run ID from the dispatch response')
+    raw = receipt_path(shared, run_id)
+    if raw is None or raw.parent != (shared / 'runs').resolve():
+        raise ValueError('run receipt unavailable')
+    if not raw.exists():
+        return {'run_id': run_id, 'admission': 'unconfirmed', 'status': 'unknown'}
+    try:
+        run = plain_directory(raw)
+    except (ValueError, OSError, RuntimeError):
+        raise ValueError('run receipt unavailable') from None
+
+    def read_owned(name):
+        path = run / name
+        if not path.is_file() or path.resolve() != path or path.stat().st_size > 8 * 1024 * 1024:
+            return {}
+        return safe_read_json(path, {})
+
+    request = read_owned('request.json')
+    if not isinstance(request, dict) or request.get('run_id') != run_id:
+        return {'run_id': run_id, 'admission': 'unconfirmed', 'status': 'unknown'}
+    receipt = read_owned('accepted.json')
+    accepted = (isinstance(receipt, dict) and receipt.get('run_id') == run_id
+                and path_normkey(receipt.get('run_dir')) == path_normkey(str(run)))
+    result = read_owned('result.json')
+    status = result.get('status') if isinstance(result, dict) and result.get('run_id') == run_id else None
+    known_statuses = TERMINAL | {'queued', 'running', 'verifying', 'dispatching'}
+    return {'run_id': run_id, 'admission': 'accepted' if accepted else 'unconfirmed',
+            'status': status if isinstance(status, str) and status in known_statuses else 'unknown'}
+
+
 class Service:
     def __init__(self):
         self.diagnostics = None
@@ -190,6 +229,8 @@ class Service:
         config, path = loaded if loaded is not None else load_config()
         defaults = config['codex']
         shared = state_dir(defaults['stateDir'] or None)
+        if name == 'codex_receipt':
+            return read_receipt(shared, fields['run_id'])
         if name == 'codex_config':
             return {'config': config, 'config_path': str(path), 'state_dir': str(shared)}
         if name == 'codex_task_state':
@@ -208,41 +249,23 @@ class Service:
                 )
                 enriched.append({**row, **extra})
             return {'threads': enriched}
-        if name == 'codex_panel':
+        if name in {'codex_panel', 'codex_panel_data'}:
             workdir = cli.absolute(fields['workdir']) if (fields.get('workdir') or '').strip() else None
-            snap = collect_monitor_snapshot(
-                shared,
-                scope=fields.get('scope') or 'current',
-                conversation_id=fields.get('conversation_id') or '',
-                workdir=str(workdir) if workdir else None,
-                search=fields.get('search', ''),
-                limit=fields.get('limit', 40),
-            )
-            detail = None
-            if (fields.get('run_dir') or '').strip() or (fields.get('thread_id') or '').strip():
-                detail = read_session_detail(
-                    shared,
-                    run_dir=fields.get('run_dir') or None,
-                    thread_id=fields.get('thread_id') or None,
-                )
-            return {'snapshot': snap, 'detail': detail}
-        if name == 'codex_panel_data':
-            action = fields['action']
-            if action == 'snapshot':
-                workdir = cli.absolute(fields['workdir']) if (fields.get('workdir') or '').strip() else None
-                return collect_monitor_snapshot(
-                    shared,
-                    scope=fields.get('scope') or 'current',
-                    conversation_id=fields.get('conversation_id') or '',
-                    workdir=str(workdir) if workdir else None,
-                    search=fields.get('search', ''),
-                    limit=fields.get('limit', 40),
-                )
-            return read_session_detail(
-                shared,
-                run_dir=fields.get('run_dir') or None,
-                thread_id=fields.get('thread_id') or None,
-            )
+            scope = {
+                'scope': fields.get('scope', 'current'),
+                'conversation_id': fields.get('conversation_id', ''),
+                'workdir': str(workdir) if workdir else None,
+            }
+            target = {'run_dir': fields.get('run_dir'), 'thread_id': fields.get('thread_id')}
+            if fields.get('action') == 'detail':
+                return read_session_detail(shared, **scope, **target)
+            snap = collect_monitor_snapshot(shared, **scope, search=fields.get('search', ''),
+                                            limit=fields.get('limit', 40))
+            if name == 'codex_panel_data':
+                return snap
+            # The model-visible launcher never returns rich timeline content.
+            # A selected target is fetched by the scoped panel data endpoint.
+            return {'snapshot': snap, 'detail': None}
         if name == 'codex_panel_send':
             return self.panel_send(fields, defaults, shared)
         if name in {'codex_run', 'codex_start'}:
@@ -267,72 +290,76 @@ class Service:
         return payload
 
     def panel_send(self, fields, defaults, shared):
+        # A panel tool is callable from CLI too. Visibility is not proof of scope.
+        scope = fields.get('scope', 'current')
+        locator = (fields.get('run_dir') or '').strip()
+        thread_id = (fields.get('thread_id') or '').strip()
+        if not locator or not thread_id:
+            raise ValueError('请先选择已核实的子任务记录')
+        target = panel_followup_target(shared, scope=scope, conversation_id=fields.get('conversation_id', ''),
+                                       run_dir=locator, thread_id=thread_id)
+        requested_owner = panel_conversation_id(fields.get('conversation_id'))
+        if requested_owner and requested_owner != target.conversation:
+            raise ValueError('跟进对话与已记录的目标不一致')
+        submitted_workdir = fields.get('workdir') or ''
+        if submitted_workdir and path_normkey(str(cli.absolute(submitted_workdir))) != target.workdir:
+            raise ValueError('跟进工作目录与已记录的目标不一致')
+
+        req, tid, workdir = target.request, target.thread_id, target.workdir
+        original_sandbox = req.get('sandbox')
+        sandbox = fields.get('sandbox') or original_sandbox
+        if (original_sandbox not in {'workspace-write', 'read-only'} or
+                sandbox not in {'workspace-write', 'read-only'} or
+                original_sandbox == 'read-only' and sandbox != 'read-only'):
+            raise ValueError('无法确认目标权限，或请求超过该次运行的权限')
+
         chome = codex_home_dir()
-        tid = (fields.get('thread_id') or '').strip()
-        rdir_raw = (fields.get('run_dir') or '').strip()
-        latest_req = {}
-        if rdir_raw:
-            run = shared_run(rdir_raw, shared)
-            latest_req = safe_read_json(run / 'request.json', {}) or {}
-            res = safe_read_json(run / 'result.json', {}) or {}
-            if not tid:
-                tid = str(res.get('thread_id') or latest_req.get('resume') or '').strip()
-        if not tid:
-            raise ValueError('当前子 Agent 尚未生成 thread_id，请等待其启动就绪后再介入。')
-        cmeta = _lookup_codex_metadata_by_threads(chome, [tid]).get(tid, {})
-        workdir = (
-            (fields.get('workdir') or '').strip()
-            or normalize_fs_path(latest_req.get('workdir'))
-            or cmeta.get('cwd')
-            or ''
-        )
         lock_state = writer_lock_status(chome, tid)
         mode = fields.get('mode') or 'auto'
         if mode == 'queue' or (mode == 'auto' and lock_state == 'locked'):
+            meta = _lookup_codex_metadata_by_threads(chome, [tid]).get(tid) or {}
+            if path_normkey(meta.get('cwd')) != workdir or meta.get('sandbox') != sandbox:
+                raise ValueError('无法核实 Codex 桌面队列使用同一工作目录和权限，请直接在 Codex 中继续')
             queued = queue_codex_message(
-                chome, tid, fields['prompt'],
-                workdir=workdir, codex_path=defaults.get('codexPath', ''),
+                chome, tid, fields['prompt'], workdir=workdir, codex_path=defaults.get('codexPath', ''),
             )
-            detail = read_session_detail(shared, codex_home=chome, thread_id=tid, run_dir=rdir_raw or None)
-            return {**queued, 'writer_lock': lock_state, 'detail': detail}
-        if lock_state == 'locked':
-            raise ValueError('Codex 桌面端当前持有该线程写锁，请使用『自动不抢锁』或『Codex 队列』避免抢锁。')
-        if not workdir:
-            raise ValueError('无法确定工作目录 workdir，不能恢复该子 Agent 会话。')
+            return {**queued, 'writer_lock': lock_state}
+        if lock_state not in {'idle', 'unlocked'}:
+            raise ValueError('无法确认线程可写，请在 Codex 中检查，或在权限可核实时使用队列')
+
         active_on_thread = False
         try:
             with read_state(shared) as db:
                 if db is not None and 'tickets' in dispatch_tables(db):
                     active_on_thread = bool(db.execute(
-                        'SELECT 1 FROM tickets WHERE active=1 AND LOWER(thread)=LOWER(?) LIMIT 1',
-                        (tid,),
+                        'SELECT 1 FROM tickets WHERE active=1 AND LOWER(thread)=LOWER(?) LIMIT 1', (tid,),
                     ).fetchone())
         except sqlite3.Error:
-            active_on_thread = False
+            pass
         submit_fields = {
-            'workdir': workdir,
-            'task': fields['prompt'],
-            'resume': tid,
-            'sandbox': fields.get('sandbox') or latest_req.get('sandbox') or defaults['defaultSandbox'],
-            'conversation_id': (fields.get('conversation_id') or '').strip() or detect_active_conversation(shared)['conversation_id'],
+            'workdir': workdir, 'task': fields['prompt'], 'resume': tid, 'sandbox': sandbox,
+            'conversation_id': target.conversation or None,
         }
-        if latest_req.get('lane'):
-            submit_fields['lane'] = latest_req['lane']
-        model = latest_req.get('model') or cmeta.get('model') or ''
-        if model:
-            submit_fields['model'] = model
-        effort = latest_req.get('effort') or cmeta.get('reasoning_effort') or ''
-        if effort in cli.EFFORT_BUDGET:
-            submit_fields['effort'] = effort
-        sub = self.submit('codex_start', submit_fields, defaults, shared)
-        return {
-            **sub,
-            'ok': bool(sub.get('accepted', True)),
-            'delivery': 'dispatch_queue' if active_on_thread else 'subagent_started',
-            'writer_lock': lock_state,
-        }
+        if req.get('lane'):
+            submit_fields['lane'] = req['lane']
+        if req.get('model'):
+            submit_fields['model'] = req['model']
+        if req.get('effort') in cli.EFFORT_BUDGET:
+            submit_fields['effort'] = req['effort']
+        if req.get('backend') in ('cli', 'sdk'):
+            submit_fields['backend'] = req['backend']
+        sub = self.submit('codex_start', submit_fields, defaults, shared, bound_origin=True)
+        return {**sub, 'ok': bool(sub.get('accepted', True)),
+                'delivery': 'dispatch_queue' if active_on_thread else 'subagent_started',
+                'writer_lock': lock_state}
 
-    def submit(self, name, fields, defaults, shared):
+    def submit(self, name, fields, defaults, shared, *, bound_origin=False):
+        if fields.get('resume') and not bound_origin:
+            tid = str(uuid.UUID(fields['resume']))
+            lock = writer_lock_status(codex_home_dir(), tid)
+            if lock not in {'idle', 'unlocked'}:
+                return {'status': 'error', 'code': 'thread_writer_busy', 'writer_lock': lock,
+                        'errors': ['Codex writer is busy or cannot be verified. Use the scoped panel queue or continue in Codex Desktop; no new run was started.']}
         args = cli.parser().parse_args(['run'])
         args.task = fields['task']
         args.state_dir = str(shared)
@@ -346,9 +373,11 @@ class Service:
                 'required_files': fields.get('required_files', [])}
         request, prompt, schema = cli.prepare(args, inline_spec=spec)
         request['max_parallel_lanes'] = defaults['maxParallelLanes']
+        # Initial attribution comes from the matching host pre-hook, not a caller-supplied ID.
+        conversation = fields.get('conversation_id') if bound_origin else ''
         run, accepted = cli.submit(
             request, prompt, schema, reap_background=True,
-            conversation_id=(fields.get('conversation_id') or '').strip(),
+            conversation_id=conversation.strip() if conversation is not None else None,
         )
         if name == 'codex_run':
             return cli.wait_result(run, stop_wait=self.closed)
@@ -367,7 +396,8 @@ class Service:
             if loaded:
                 settings = loaded[0]['logging']
             result = self.tool(name, fields, loaded)
-            failed = result.get('status') in TERMINAL - {'ok'} or result.get('accepted') is False
+            failed = (result.get('status') == 'error' or result.get('accepted') is False
+                      or (name != 'codex_receipt' and result.get('status') in TERMINAL - {'ok'}))
         except (ValueError, TypeError, OSError, RuntimeError, ImportError, sqlite3.Error) as exc:
             result, failed = {'status': 'error', 'errors': [str(exc)]}, True
         logger = logging.getLogger('codex-subagent.mcp')

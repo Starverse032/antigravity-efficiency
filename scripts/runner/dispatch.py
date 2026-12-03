@@ -16,6 +16,7 @@ from .store import plain_directory, read_json
 LIMIT = 10
 DATABASE = 'dispatch-v1.sqlite3'
 SCHEMA_VERSION = 3
+SDK_TERMINAL_TURNS = frozenset({'completed', 'interrupted', 'failed'})
 
 
 def state_dir(path=None):
@@ -134,6 +135,34 @@ def preflight(path=None):
         db.execute('RELEASE probe')
 
 
+def lookup_task(request, fingerprint):
+    """Read the exact persistent admission without opening a writer transaction."""
+    task_id = request.get('task_id')
+    if not task_id:
+        return None
+    with read_state(request.get('state_dir')) as db:
+        if db is None or 'task_receipts' not in tables(db):
+            return None
+        row = db.execute('SELECT * FROM task_receipts WHERE task_id=?', (task_id,)).fetchone()
+        if row and row['fingerprint'] != fingerprint:
+            raise ValueError(f'task ID conflict: {task_id!r} was submitted with different parameters')
+        return row['run_dir'] if row else None
+
+
+def receipt_path(path, run_id):
+    """Find one exact run without searching directories or returning any history."""
+    with read_state(path) as db:
+        if db is None:
+            return None
+        found = set()
+        present = tables(db)
+        for table in ('task_receipts', 'run_records'):
+            if table in present:
+                found.update(row[0] for row in db.execute(
+                    f'SELECT run_dir FROM {table} WHERE run_id=? LIMIT 2', (run_id,)))
+        return Path(found.pop()) if len(found) == 1 else None
+
+
 def reserve_task(request, fingerprint):
     task_id = request.get('task_id')
     if not task_id:
@@ -155,6 +184,75 @@ def abandon_task(request):
         with transaction(request.get('state_dir')) as db:
             db.execute('DELETE FROM task_receipts WHERE task_id=? AND run_id=?',
                        (request['task_id'], request['run_id']))
+
+
+def _create_reconciliations(db):
+    # Additive extension: older v3 readers ignore this table.
+    db.execute('''CREATE TABLE IF NOT EXISTS reconciliations (
+        run_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+        remote_turn_status TEXT NOT NULL DEFAULT '', reconciled_at REAL NOT NULL DEFAULT 0)''')
+
+
+def _reconciliation_row(db, run, run_id, thread_id, turn_id):
+    if db is None:
+        return None, None
+    present = tables(db)
+    if not {'run_records', 'tickets'} <= present:
+        return None, None
+    record = db.execute('SELECT run_dir FROM run_records WHERE run_id=?', (run_id,)).fetchone()
+    if record is None or Path(record['run_dir']) != run:
+        return None, None
+    ticket = db.execute('SELECT * FROM tickets WHERE run=?', (run_id,)).fetchone()
+    evidence = None
+    if 'reconciliations' in present:
+        evidence = db.execute('''SELECT thread_id,turn_id,remote_turn_status,reconciled_at
+                                  FROM reconciliations WHERE run_id=?''', (run_id,)).fetchone()
+    if evidence is not None:
+        if evidence['thread_id'] != thread_id or evidence['turn_id'] != turn_id:
+            raise ValueError('receipt does not match the recorded SDK turn; reservation kept')
+        if evidence['remote_turn_status'] in SDK_TERMINAL_TURNS and ticket is None:
+            return None, dict(evidence)
+        if evidence['remote_turn_status'] or ticket is None:
+            raise ValueError('inconsistent reconciliation metadata; original reservation unchanged')
+    return ({**dict(ticket), 'turn_bound': evidence is not None} if ticket is not None else None, None)
+
+
+def _verify_reconciliation_ticket(ticket, thread_id):
+    if not ticket['active'] or not ticket['reconcile'] or ticket['thread'] != thread_id.casefold():
+        raise ValueError('ticket does not match the recorded SDK thread awaiting reconciliation')
+    if not ticket['birth'] or not isinstance(ticket['pid'], int) or ticket['pid'] <= 0 or ticket_alive(ticket):
+        raise ValueError('original process tree is still active or could not be verified; reservation kept')
+
+
+def reconciliation_state(path, run, run_id, thread_id, turn_id):
+    with read_state(path) as db:
+        ticket, proof = _reconciliation_row(db, run, run_id, thread_id, turn_id)
+    if ticket is not None:
+        _verify_reconciliation_ticket(ticket, thread_id)
+    return ticket, proof
+
+
+def release_reconciliation(path, run, expected, thread_id, turn_id, remote_status):
+    if remote_status not in SDK_TERMINAL_TURNS:
+        raise ValueError('the SDK turn is not confirmed terminal')
+    run_id = expected['run']
+    with transaction(path) as db:
+        ticket, proof = _reconciliation_row(db, run, run_id, thread_id, turn_id)
+        if proof is not None:
+            return proof
+        if ticket != expected:
+            raise ValueError('reconciliation ticket changed during SDK read; retry without releasing')
+        _verify_reconciliation_ticket(ticket, thread_id)
+        # Commit the observed proof and the release together.
+        _create_reconciliations(db)
+        observed_at = time.time()
+        db.execute('''INSERT INTO reconciliations VALUES (?,?,?,?,?)
+                      ON CONFLICT(run_id) DO UPDATE SET remote_turn_status=excluded.remote_turn_status,
+                                                        reconciled_at=excluded.reconciled_at''',
+                   (run_id, thread_id, turn_id, remote_status, observed_at))
+        db.execute('DELETE FROM tickets WHERE run=?', (run_id,))
+        return {'thread_id': thread_id, 'turn_id': turn_id, 'remote_turn_status': remote_status,
+                'reconciled_at': observed_at}
 
 
 def list_threads(path=None, workdir=None, limit=20):
@@ -254,6 +352,8 @@ def prune_runs(path, older_than_days, dry_run):
                 if not dry_run:
                     shutil.rmtree(run)
                     db.execute('DELETE FROM run_records WHERE run_id=?', (record['run_id'],))
+                    if 'reconciliations' in existing:
+                        db.execute('DELETE FROM reconciliations WHERE run_id=?', (record['run_id'],))
                 selected.append(str(run))
             except (ValueError, FileNotFoundError):
                 # Partial/malformed run data and concurrent removals are not candidates.
@@ -365,7 +465,11 @@ class Ticket:
             db.execute('UPDATE tickets SET thread=? WHERE run=? AND active=1', (thread_id.casefold(), self.key))
 
     def finish(self, result):
-        if self.child and not owned_tree_stopped(self.child):
+        unknown_sdk = (self.req.get('backend') == 'sdk' and result.get('pending_reconciliation')
+                       and result.get('execution', {}).get('status') == 'status_unknown')
+        # A still-draining local process does not make an unknown remote turn safe.
+        # Preserve its quarantine even after the eventual exit of the owned child.
+        if not unknown_sdk and self.child and not owned_tree_stopped(self.child):
             return
         with transaction(self.path) as db:
             thread = result.get('thread_id')
@@ -373,6 +477,10 @@ class Ticket:
                 if thread:
                     db.execute('UPDATE tickets SET thread=? WHERE run=?', (thread.casefold(), self.key))
                 db.execute('UPDATE tickets SET active=1,reconcile=1 WHERE run=?', (self.key,))
+                if unknown_sdk:
+                    _create_reconciliations(db)
+                    db.execute('''INSERT OR IGNORE INTO reconciliations(run_id,thread_id,turn_id)
+                                  VALUES (?,?,?)''', (self.key, thread or '', result.get('turn_id') or ''))
                 return
             if thread and result['execution'].get('status') == 'completed' and not self.req.get('ephemeral'):
                 group = self.req.get('project') or {}
