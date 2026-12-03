@@ -59,8 +59,8 @@ class RunnerTests(unittest.TestCase):
         return subprocess.run([sys.executable,'-B',str(ROOT/'scripts/codex_run.py'),*map(str,args)],
                               env=self.env,capture_output=True,text=True,encoding='utf-8',
                               timeout=timeout,input=input,stdin=stdin)
-    def task(self,text='fixture',*extra):
-        result=self.cli('--task',text,'--workdir',self.base,*extra)
+    def task(self,text='fixture',*extra,workdir=None):
+        result=self.cli('--task',text,'--workdir',workdir or self.base,*extra)
         self.assertTrue(result.stdout.strip(),result.stderr)
         run=Path(json.loads(result.stdout)['run_dir'])
         return result,run,read_json(run/'result.json')
@@ -245,16 +245,20 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(len(list(run.parent.iterdir())),1)
 
     def test_plain_lane_resume_and_change_evidence(self):
-        first,_,_ = self.task('fixture:changed','--lane','work')
-        self.assertEqual(first.returncode,0,first.stderr)
-        before=json.loads(first.stdout)
-        self.assertEqual(before['changed_files'],['file.txt'])
-        second,_,_ = self.task('fixture','--lane','work')
-        self.assertEqual(second.returncode,0,second.stderr)
-        self.assertEqual(json.loads(second.stdout)['thread_id'],before['thread_id'])
-        listed=self.cli('list-threads','--workdir',self.base)
-        self.assertEqual(listed.returncode,0,listed.stderr)
-        self.assertEqual(json.loads(listed.stdout)[0]['thread_id'],before['thread_id'])
+        # Exercise the event-only fallback outside the checkout's ignored scratch tree.
+        with tempfile.TemporaryDirectory(prefix='codex-lane-worktree-') as temp:
+            workdir=Path(temp)
+            shutil.copyfile(ROOT/'tests/fixtures/exec',workdir/'exec')
+            first,_,_ = self.task('fixture:changed','--lane','work',workdir=workdir)
+            self.assertEqual(first.returncode,0,first.stderr)
+            before=json.loads(first.stdout)
+            self.assertEqual(before['changed_files'],['file.txt'])
+            second,_,_ = self.task('fixture','--lane','work',workdir=workdir)
+            self.assertEqual(second.returncode,0,second.stderr)
+            self.assertEqual(json.loads(second.stdout)['thread_id'],before['thread_id'])
+            listed=self.cli('list-threads','--workdir',workdir)
+            self.assertEqual(listed.returncode,0,listed.stderr)
+            self.assertEqual(json.loads(listed.stdout)[0]['thread_id'],before['thread_id'])
 
     def test_preflight_invalid_state_leaves_no_run_directory(self):
         invalid=self.base/'state-is-a-file'
