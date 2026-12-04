@@ -604,6 +604,17 @@ def _desktop_sandbox(raw: str, workdir: str) -> str:
         return ''
     if not isinstance(policy, dict):
         return ''
+    # Codex Desktop 0.173+ persists the effective read-only policy as
+    # a managed profile. Accept the exact restricted shape only; opaque
+    # grants, additional write paths, and network access still fail closed.
+    if policy == {
+        'type': 'managed',
+        'file_system': {'type': 'restricted', 'entries': [
+            {'path': {'type': 'special', 'value': {'kind': 'root'}}, 'access': 'read'},
+        ]},
+        'network': 'restricted',
+    }:
+        return 'read-only'
     known = {'type', 'network_access', 'networkAccess', 'writable_roots', 'writableRoots',
              'exclude_tmpdir_env_var', 'excludeTmpdirEnvVar', 'exclude_slash_tmp', 'excludeSlashTmp'}
     if policy.keys() - known or any(policy.get(key, False) is not False for key in ('network_access', 'networkAccess')):

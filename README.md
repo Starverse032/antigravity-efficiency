@@ -11,7 +11,8 @@
 ![Dependencies](https://img.shields.io/badge/%E4%BE%9D%E8%B5%96-%E7%BA%AF%E6%A0%87%E5%87%86%E5%BA%93-brightgreen)
 ![Host](https://img.shields.io/badge/Host-Antigravity%20Native%20Plugin-orange)
 
-> **4.2.0-preview.3（预发布）**：[下载本版](https://github.com/Starverse032/antigravity-efficiency/releases/tag/v4.2.0-preview.3)。解压后从含 `plugin.json` 的目录安装。预览版和 [最新稳定版](https://github.com/Starverse032/antigravity-efficiency/releases/latest) 分开提供。
+> **4.2.0-preview.4（预发布）**：[下载本版](https://github.com/Starverse032/antigravity-efficiency/releases/tag/v4.2.0-preview.4)。解压后从含 `plugin.json` 的目录安装。预览版和 [最新稳定版](https://github.com/Starverse032/antigravity-efficiency/releases/latest) 分开提供。
+> 本版仅修复新版 Codex Desktop 只读会话被侧栏误拒加入队列；不改变写入权限、联网限制或原生审批。
 
 ---
 

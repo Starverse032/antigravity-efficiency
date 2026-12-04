@@ -3,7 +3,7 @@ name: codex-subagent
 description: 用户明确要求调用 Codex 时，委派任务、跟踪运行并核实交付。
 license: MIT
 metadata:
-  version: "4.2.0-preview.3"
+  version: "4.2.0-preview.4"
 compatibility: Antigravity Plugin 或 Python 3.10+ 与已认证的 Codex CLI
 ---
 
