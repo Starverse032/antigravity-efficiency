@@ -576,14 +576,459 @@ def sdk_backend(req: dict, run: Path, *, schema=None, prompt=None) -> dict:
             state['warnings'].append(f'could not close SDK transport cleanly: {exc}')
     return state
 
+def app_server_command(req: dict) -> list[str]:
+    exe = find_codex(req.get('codex_path', ''))
+    cmd = [str(exe), 'app-server']
+    for item in req.get('config', []):
+        cmd += ['-c', item]
+    cmd += ['--stdio']
+    return cmd
+
+
+def _derive_thread_title(prompt_text: str, lane: str = '') -> str:
+    """Extract a clean one-line title for Codex Desktop sidebar display."""
+    chosen = ''
+    for raw_line in (prompt_text or '').splitlines():
+        line = raw_line.strip().lstrip('#').strip()
+        if not line or re.fullmatch(r'[-*_]{3,}', line):
+            continue
+        chosen = re.sub(r'\s+', ' ', line).strip()
+        break
+    if not chosen:
+        return f'[{lane}]'[:80] if lane else ''
+    if lane and not chosen.startswith(f'[{lane}]'):
+        chosen = f'[{lane}] {chosen}'
+    return chosen[:80]
+
+
+class _AppServerError(RuntimeError):
+    def __init__(self, code, message, data=None):
+        super().__init__(message)
+        self.code = code
+        self.data = data
+
+
+class _AppServerClient:
+    """Minimal pure-stdlib JSON-RPC 2.0 client over `codex app-server --stdio`."""
+
+    def __init__(self, command: list[str], cwd: str, stderr_path: Path | None = None, *, approval_handler=None):
+        self.command = command
+        self.cwd = cwd
+        self.stderr_path = stderr_path
+        self.approval_handler = approval_handler
+        self.proc = None
+        self._stderr_handle = None
+        self._write_lock = threading.Lock()
+        self._pending_lock = threading.Lock()
+        self._pending: dict[int, tuple[threading.Event, dict]] = {}
+        self._next_id = 1
+        self._reader_thread = None
+        self._closed = False
+        self.notifications: queue.Queue[tuple[str, dict | None]] = queue.Queue()
+
+    def start(self) -> None:
+        launch: dict = {}
+        if os.name == 'nt':
+            info = subprocess.STARTUPINFO()
+            info.dwFlags = subprocess.STARTF_USESHOWWINDOW
+            info.wShowWindow = subprocess.SW_HIDE
+            launch.update(startupinfo=info, creationflags=subprocess.CREATE_NO_WINDOW)
+        if self.stderr_path is not None:
+            self._stderr_handle = self.stderr_path.open('ab')
+            stderr_target = self._stderr_handle
+        else:
+            stderr_target = subprocess.DEVNULL
+        self.proc = subprocess.Popen(
+            self.command,
+            cwd=self.cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=stderr_target,
+            **launch,
+        )
+        self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._reader_thread.start()
+
+    def _send(self, payload: dict) -> None:
+        proc = self.proc
+        if proc is None or proc.stdin is None or self._closed:
+            raise OSError('app-server transport is closed')
+        encoded = (json.dumps(payload, ensure_ascii=False) + '\n').encode('utf-8')
+        with self._write_lock:
+            proc.stdin.write(encoded)
+            proc.stdin.flush()
+
+    def _read_loop(self) -> None:
+        assert self.proc is not None and self.proc.stdout is not None
+        approval_methods = {
+            'item/commandExecution/requestApproval',
+            'item/fileChange/requestApproval',
+            'item/permissions/requestApproval',
+            'execCommandApproval',
+            'applyPatchApproval',
+        }
+        try:
+            for raw in self.proc.stdout:
+                line = raw.decode('utf-8', 'replace').strip()
+                if not line:
+                    continue
+                try:
+                    msg = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                has_id = 'id' in msg
+                method = msg.get('method')
+                if has_id and not method:
+                    req_id = msg['id']
+                    with self._pending_lock:
+                        entry = self._pending.pop(req_id, None)
+                    if entry is not None:
+                        ev, box = entry
+                        box['msg'] = msg
+                        ev.set()
+                elif has_id and isinstance(method, str):
+                    req_id = msg['id']
+                    params = msg.get('params') or {}
+                    if method in approval_methods and self.approval_handler is not None:
+                        try:
+                            decision = self.approval_handler(method, params)
+                        except Exception:
+                            decision = {'decision': 'decline'}
+                        try:
+                            self._send({'jsonrpc': '2.0', 'id': req_id, 'result': decision})
+                        except OSError:
+                            pass
+                    else:
+                        try:
+                            self._send({
+                                'jsonrpc': '2.0',
+                                'id': req_id,
+                                'error': {'code': -32601, 'message': f'Unsupported client request: {method}'},
+                            })
+                        except OSError:
+                            pass
+                elif isinstance(method, str):
+                    self.notifications.put((method, msg.get('params') if isinstance(msg.get('params'), dict) else {}))
+        finally:
+            with self._pending_lock:
+                pending = list(self._pending.values())
+                self._pending.clear()
+            for ev, box in pending:
+                box['msg'] = {'error': {'code': -32000, 'message': 'app-server closed before responding'}}
+                ev.set()
+            self.notifications.put(('eof', None))
+
+    def request(self, method: str, params: dict | None = None, *, timeout: float = 60.0) -> dict:
+        with self._pending_lock:
+            req_id = self._next_id
+            self._next_id += 1
+            ev = threading.Event()
+            box: dict = {}
+            self._pending[req_id] = (ev, box)
+        payload: dict = {'jsonrpc': '2.0', 'id': req_id, 'method': method}
+        if params is not None:
+            payload['params'] = params
+        try:
+            self._send(payload)
+        except BaseException:
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            raise
+        if not ev.wait(timeout):
+            with self._pending_lock:
+                self._pending.pop(req_id, None)
+            raise TimeoutError(f'app-server request timed out: {method}')
+        msg = box.get('msg') or {}
+        if 'error' in msg and msg['error'] is not None:
+            err = msg['error']
+            if isinstance(err, dict):
+                raise _AppServerError(err.get('code'), str(err.get('message') or err), err.get('data'))
+            raise _AppServerError(None, str(err))
+        result = msg.get('result')
+        return result if isinstance(result, dict) else {}
+
+    def notify(self, method: str, params: dict | None = None) -> None:
+        payload: dict = {'jsonrpc': '2.0', 'method': method}
+        if params is not None:
+            payload['params'] = params
+        self._send(payload)
+
+    def close(self) -> None:
+        self._closed = True
+        proc = self.proc
+        if proc is not None:
+            try:
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+            if proc.stdout and not proc.stdout.closed:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+        if self._reader_thread is not None:
+            self._reader_thread.join(timeout=2)
+        if self._stderr_handle is not None:
+            try:
+                self._stderr_handle.close()
+            except OSError:
+                pass
+
+
+def inspect_app_server_turn(executable, workdir, thread_id, turn_id):
+    """Query one recorded turn via pure-stdlib `codex app-server --stdio`."""
+    client = _AppServerClient([str(executable), 'app-server', '--stdio'], str(workdir))
+    try:
+        client.start()
+        client.request('initialize', {'clientInfo': {'name': 'antigravity-efficiency', 'title': 'Antigravity Efficiency', 'version': VERSION}})
+        client.notify('initialized')
+        response = client.request('thread/read', {'threadId': thread_id, 'includeTurns': True})
+        thread = response.get('thread')
+        if not isinstance(thread, dict) or thread.get('id') != thread_id:
+            return None
+        matches = [turn for turn in thread.get('turns', [])
+                   if isinstance(turn, dict) and turn.get('id') == turn_id]
+        status = matches[0].get('status') if len(matches) == 1 else None
+        return status if isinstance(status, str) else None
+    finally:
+        client.close()
+
+
+def app_server_backend(req: dict, run: Path, *, schema=None, prompt=None) -> dict:
+    if schema is not None:
+        write_json(run / 'response-schema.json', schema)
+    command = app_server_command(req)
+    write_json(run / 'command.json', [*command, '<stdio JSON-RPC 2.0>'])
+    state = empty_execution()
+
+    def deny_approval(method, params):
+        state['warnings'].append(f'denied unexpected client approval request: {method}')
+        return {'decision': 'decline'}
+
+    client = _AppServerClient(command, req['workdir'], run / 'cli-stderr.log', approval_handler=deny_approval)
+    done = threading.Event()
+    ids: dict[str, str] = {}
+
+    def interrupt_watcher():
+        while not done.wait(.1):
+            if (run / 'cancel.request').exists() and ids.get('turn') and ids.get('thread'):
+                try:
+                    client.request('turn/interrupt', {'threadId': ids['thread'], 'turnId': ids['turn']}, timeout=10)
+                except Exception:
+                    pass
+                return
+
+    watcher = threading.Thread(target=interrupt_watcher, daemon=True)
+    prompt_text = prompt if prompt is not None else (run / 'prompt.md').read_text('utf-8')
+    try:
+        client.start()
+        client.request('initialize', {
+            'clientInfo': {
+                'name': 'antigravity-efficiency',
+                'title': 'Antigravity Efficiency',
+                'version': VERSION,
+            }
+        })
+        client.notify('initialized')
+
+        sandbox = 'danger-full-access' if req.get('danger') else req['sandbox']
+        thread_params: dict = {
+            'cwd': req['workdir'],
+            'sandbox': sandbox,
+            'approvalPolicy': 'on-request' if req['approval'] == 'approve-for-me' else 'never',
+        }
+        if req['approval'] == 'approve-for-me':
+            thread_params['approvalsReviewer'] = 'auto_review'
+        if req.get('model'):
+            thread_params['model'] = req['model']
+        if sandbox == 'workspace-write':
+            roots = list(req.get('add_dirs', []))
+            if schema is not None:
+                roots.append(req['run_dir'])
+            if roots:
+                thread_params['config'] = {'sandbox_workspace_write.writable_roots': list(dict.fromkeys(roots))}
+
+        if req.get('resume'):
+            busy_deadline = time.monotonic() + 5
+            delay = .25
+            while True:
+                try:
+                    resp = client.request('thread/resume', {'threadId': req['resume'], **thread_params})
+                    break
+                except _AppServerError as exc:
+                    if exc.code != -32600 or not writer_busy(exc, req['resume']):
+                        raise
+                    if (run / 'cancel.request').exists() or time.monotonic() + delay >= busy_deadline:
+                        return busy_result(state, req['resume'])
+                    state['thread_id'] = req['resume']
+                    save_progress(run, state, 'waiting_for_writer', 'thread_busy', event=False)
+                    time.sleep(delay)
+                    delay = min(1, delay * 2)
+        else:
+            thread_params['ephemeral'] = bool(req.get('ephemeral', False))
+            thread_params['threadSource'] = 'user'
+            resp = client.request('thread/start', thread_params)
+
+        thread_obj = resp.get('thread') or {}
+        thread_id = str(thread_obj.get('id') or req.get('resume') or '')
+        if not thread_id:
+            raise RuntimeError('codex app-server did not return a thread id')
+        state['thread_id'] = ids['thread'] = thread_id
+
+        if not req.get('resume') and not req.get('ephemeral'):
+            title = _derive_thread_title(prompt_text, req.get('lane') or '')
+            if title:
+                try:
+                    client.request('thread/name/set', {'threadId': thread_id, 'name': title}, timeout=10)
+                except Exception:
+                    pass
+
+        save_progress(run, state, 'starting_turn', event=False)
+        input_items = [{'type': 'text', 'text': prompt_text, 'text_elements': []}]
+        input_items += [{'type': 'localImage', 'path': path} for path in req.get('input_images', [])]
+        turn_params: dict = {'threadId': thread_id, 'input': input_items}
+        if schema is not None:
+            turn_params['outputSchema'] = schema
+        if req.get('effort'):
+            turn_params['effort'] = req['effort']
+        if (run / 'cancel.request').exists():
+            state['status'] = 'interrupted'
+            return state
+
+        state['turn_observed'] = True
+        save_progress(run, state, 'starting_turn', event=False)
+        started = client.request('turn/start', turn_params)
+        turn_id = str((started.get('turn') or {}).get('id') or '')
+        state['turn_id'] = ids['turn'] = turn_id
+        save_progress(run, state, 'running', event=False)
+        watcher.start()
+
+        last_received = time.monotonic()
+        next_query = last_received + 30
+
+        def recover_turn_from_read(reason_warning: str) -> bool:
+            try:
+                read_resp = client.request('thread/read', {'threadId': thread_id, 'includeTurns': True}, timeout=15)
+                thread = read_resp.get('thread') or {}
+                turn = next((item for item in thread.get('turns', []) if isinstance(item, dict) and item.get('id') == turn_id), None)
+                if not turn or turn.get('status') not in {'completed', 'interrupted', 'failed'}:
+                    return False
+                for item in turn.get('items', []):
+                    if isinstance(item, dict) and norm(item.get('type')) in {'agentmessage', 'assistantmessage'}:
+                        consume_item(item, state)
+                state['status'] = turn['status']
+                state['turn_terminal'] = turn['status']
+                if turn.get('error'):
+                    state['errors'].append(str(turn['error']))
+                if reason_warning not in state['warnings']:
+                    state['warnings'].append(reason_warning)
+                save_progress(run, state, 'running', 'turn_reconciled', event=False)
+                return True
+            except Exception as exc:
+                warning = f'app-server turn status query failed: {exc}'
+                if warning not in state['warnings']:
+                    state['warnings'].append(warning)
+                return False
+
+        with (run / 'events.jsonl').open('w', encoding='utf-8') as events:
+            while True:
+                try:
+                    method, body = client.notifications.get(timeout=.25)
+                except queue.Empty:
+                    if time.monotonic() >= max(next_query, last_received + 30):
+                        next_query = time.monotonic() + 30
+                        if recover_turn_from_read('app-server terminal turn recovered by thread/read after notification silence'):
+                            break
+                        save_progress(run, state, 'running', 'turn_reconciling', event=False)
+                    continue
+                if method == 'eof':
+                    if client.proc and client.proc.poll() is not None:
+                        state['codex_returncode'] = client.proc.returncode
+                    if not state.get('turn_terminal'):
+                        state['errors'].append('codex app-server closed before turn/completed')
+                    break
+                body = dict(body) if isinstance(body, dict) else {}
+                last_received = time.monotonic()
+                if method in {'item/started', 'item/completed'} and isinstance(body.get('item'), dict) and body['item'].get('type') == 'imageGeneration':
+                    body = {**body, 'item': {k: v for k, v in body['item'].items() if k != 'result'}}
+                events.write(json.dumps({'method': method, 'params': body}, ensure_ascii=False) + '\n')
+                events.flush()
+                if method == 'item/completed' and isinstance(body.get('item'), dict):
+                    consume_item(body['item'], state)
+                    save_progress(run, state, 'running', 'item_completed')
+                elif method == 'thread/tokenUsage/updated':
+                    raw = (body.get('tokenUsage') or {}).get('last') or {}
+                    state['usage'] = {re.sub(r'(?<!^)(?=[A-Z])', '_', k).lower(): v for k, v in raw.items()}
+                    save_progress(run, state, 'running', 'usage_updated')
+                elif method == 'error':
+                    err_msg = body.get('message') or body.get('error') or str(body)
+                    state['errors'].append(str(err_msg))
+                    save_progress(run, state, 'running', 'error')
+                elif method == 'turn/completed':
+                    turn = body.get('turn') or {}
+                    t_status = str(turn.get('status') or 'failed')
+                    state['status'] = t_status
+                    state['turn_terminal'] = t_status
+                    if turn.get('error'):
+                        state['errors'].append(str(turn['error']))
+                    save_progress(run, state, 'running', 'turn_completed')
+                    break
+                else:
+                    progress(run, state, 'running', 'notification', event=True)
+
+        if state['status'] == 'completed' and not state['final_message']:
+            try:
+                read_resp = client.request('thread/read', {'threadId': thread_id, 'includeTurns': True}, timeout=15)
+                thread = read_resp.get('thread') or {}
+                turn = next((item for item in thread.get('turns', []) if isinstance(item, dict) and item.get('id') == turn_id), {})
+                for item in turn.get('items', []):
+                    if isinstance(item, dict) and norm(item.get('type')) in {'agentmessage', 'assistantmessage'}:
+                        consume_item(item, state)
+            except Exception:
+                pass
+        if state['status'] == 'completed' and not state['final_message']:
+            state['status'] = 'failed'
+            state['errors'].append('turn completed without a final response')
+        (run / 'last-message.md').write_text(state['final_message'], encoding='utf-8')
+    finally:
+        done.set()
+        if ids.get('thread'):
+            try:
+                client.request('thread/unsubscribe', {'threadId': ids['thread']}, timeout=5)
+            except Exception:
+                pass
+        try:
+            client.close()
+        except OSError as exc:
+            state['warnings'].append(f'could not close app-server transport cleanly: {exc}')
+    return state
+
+
 def backend_main(run: Path,plan: dict):
     request=plan['request']
     try:
-        func = sdk_backend if request['backend'] == 'sdk' else cli_backend
+        if request['backend'] == 'app_server':
+            func = app_server_backend
+        elif request['backend'] == 'sdk':
+            func = sdk_backend
+        else:
+            func = cli_backend
         state=func(request,run,schema=plan['schema'],prompt=plan['prompt'])
     except Exception as exc:
         state = read_json(run/'backend-progress.json') or empty_execution()
-        state['status'] = ('status_unknown' if request['backend'] == 'sdk' and state.get('turn_observed')
+        state['status'] = ('status_unknown' if request['backend'] in {'sdk', 'app_server'} and state.get('turn_observed')
                            and not state.get('turn_terminal') else 'failed')
         saved=read_json(run/'progress.json',{})
         state.update({k:saved[k] for k in ('thread_id','turn_id') if saved.get(k)})

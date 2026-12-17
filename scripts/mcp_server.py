@@ -62,7 +62,7 @@ RUN_FIELDS = {
     'effort': choice(cli.EFFORT_BUDGET), 'model': STRING, 'resume': STRING, 'lane': STRING,
     'task_id': STRING, 'conversation_id': OPTIONAL_STRING, 'timeout': integer(1, 3600), 'add_dirs': STRINGS,
     'checks': {'type': 'array', 'items': STRINGS}, 'required_files': STRINGS,
-    'backend': choice(('cli', 'sdk')),
+    'backend': choice(('app_server', 'cli', 'sdk')),
 }
 RUN_PATH = {'run_dir': STRING}
 
@@ -375,7 +375,7 @@ class Service:
             submit_fields['model'] = req['model']
         if req.get('effort') in cli.EFFORT_BUDGET:
             submit_fields['effort'] = req['effort']
-        if req.get('backend') in ('cli', 'sdk'):
+        if req.get('backend') in ('app_server', 'cli', 'sdk'):
             submit_fields['backend'] = req['backend']
         sub = self.submit('codex_start', submit_fields, defaults, shared, bound_origin=True)
         return {**sub, 'ok': bool(sub.get('accepted', True)),

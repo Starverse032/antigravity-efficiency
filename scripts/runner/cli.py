@@ -13,7 +13,7 @@ import time
 import threading
 import traceback
 import uuid
-from .backends import backend_main, cli_command, inspect_sdk_turn, resolve_runtime, probe_codex
+from .backends import backend_main, cli_command, inspect_app_server_turn, inspect_sdk_turn, resolve_runtime, probe_codex
 from .dispatch import (SDK_TERMINAL_TURNS, Ticket, abandon_task, list_threads, preflight, project_record,
                        prune_runs, reconciliation_state, release_reconciliation, reserve_task, lookup_task, state_dir)
 from .monitor import codex_home_dir, link_submitted_run, writer_lock_status
@@ -40,7 +40,7 @@ def parser():
     task.add_argument('--task-spec',help='Caller-authored JSON: goal, constraints, references, checks, required_files')
     for short,long in [('-C','--workdir'),('-m','--model')]:
         p.add_argument(short,long)
-    p.add_argument('--backend',choices=['sdk','cli'])
+    p.add_argument('--backend',choices=['app_server','cli','sdk'])
     p.add_argument('--preset',help='inherit (default), fast, standard, deep, max, image')
     p.add_argument('--effort',choices=EFFORT_BUDGET)
     p.add_argument('--state-dir',help='Use an explicitly configured shared state directory')
@@ -481,8 +481,8 @@ def supervise(run,plan):
         execution=read_json(run/'backend-result.json')
         if not execution:
             execution=read_json(run/'backend-progress.json',{}) or {}
-            unknown=req['backend']=='sdk' and (execution.get('turn_observed') or
-                                               execution.get('turn_id') or result.get('turn_id'))
+            unknown=req['backend'] in {'sdk','app_server'} and (execution.get('turn_observed') or
+                                                                 execution.get('turn_id') or result.get('turn_id'))
             execution.update(status='status_unknown' if unknown else 'failed')
             execution.setdefault('errors',[]).append('backend exited without a terminal result; retained available progress')
             execution.setdefault('warnings',[])
@@ -649,21 +649,22 @@ def cancel_run(run):
     write_json(run/'cancel.request',{'run_id':result['run_id']})
     return {'status':'cancel_requested','run_dir':str(run),'run_id':result['run_id']}
 
-def read_reconciliation_turn(thread_id, turn_id, *, codex_path=''):
-    """Put a hard bound on starting, querying and closing the optional SDK."""
-    if importlib.util.find_spec('openai_codex') is None:
+def read_reconciliation_turn(thread_id, turn_id, *, codex_path='', backend='app_server'):
+    """Put a hard bound on starting, querying and closing the local turn reader."""
+    use_sdk = backend == 'sdk' and importlib.util.find_spec('openai_codex') is not None
+    if backend == 'sdk' and not use_sdk:
         raise ValueError('could not confirm SDK turn: install the optional Codex SDK; reservation kept')
     executable=resolve_runtime(codex_path,ROOT/'config/runtime.local.json')
     child=OwnedProcess([sys.executable,'-B',str(ENTRY),'_read_turn'],cwd=ROOT,
                        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
     try:
-        payload=json.dumps({'executable':str(executable),'thread_id':thread_id,'turn_id':turn_id}).encode('utf-8')
+        payload=json.dumps({'executable':str(executable),'thread_id':thread_id,'turn_id':turn_id,'backend':backend}).encode('utf-8')
         try:
             stdout,_=child.proc.communicate(input=payload,timeout=12)
         except subprocess.TimeoutExpired as exc:
-            raise ValueError('could not confirm SDK turn within 12 seconds; reservation kept') from exc
+            raise ValueError('could not confirm turn within 12 seconds; reservation kept') from exc
         if child.proc.returncode:
-            raise ValueError('could not confirm SDK turn via local thread/read; reservation kept')
+            raise ValueError('could not confirm turn via local thread/read; reservation kept')
         result=json.loads(stdout)
         return result if isinstance(result,str) else None
     finally:
@@ -695,11 +696,11 @@ def reconcile_run(run,shared,*,codex_path=''):
     execution=result.get('execution')
     if (not isinstance(request,dict) or not isinstance(execution,dict)
             or not isinstance(result.get('run_id'),str) or not result['run_id']
-            or request.get('run_id') != result['run_id'] or request.get('backend') != 'sdk'
+            or request.get('run_id') != result['run_id'] or request.get('backend') not in {'sdk','app_server'}
             or request.get('run_dir') != str(run) or result.get('run_dir') != str(run)
             or request.get('state_dir') != str(shared) or result.get('status') not in TERMINAL
             or execution.get('status') != 'status_unknown'):
-        raise ValueError('this is not a terminal SDK run awaiting reconciliation in the selected state directory')
+        raise ValueError('this is not a terminal run awaiting reconciliation in the selected state directory')
     thread_id,turn_id=(result.get(key) for key in ('thread_id','turn_id'))
     if not all(isinstance(v,str) and v.strip() == v and 0 < len(v) <= 256 and not any(ord(c)<32 for c in v)
                for v in (thread_id,turn_id)):
@@ -711,7 +712,7 @@ def reconcile_run(run,shared,*,codex_path=''):
             raise ValueError('no matching pending reconciliation ticket')
         if not ticket['turn_bound'] and not _legacy_turn_matches(run,thread_id,turn_id):
             raise ValueError('legacy hold has no matching SDK backend evidence; reservation kept')
-        status=read_reconciliation_turn(thread_id,turn_id,codex_path=codex_path)
+        status=read_reconciliation_turn(thread_id,turn_id,codex_path=codex_path,backend=request.get('backend','sdk'))
         if status not in SDK_TERMINAL_TURNS:
             raise ValueError('could not confirm a terminal state for the recorded SDK turn; reservation kept')
         proof=release_reconciliation(shared,run,ticket,thread_id,turn_id,status)
@@ -739,7 +740,8 @@ def main(argv=None):
         if args.action=='_read_turn':
             try:
                 query=json.loads(sys.stdin.buffer.read().decode('utf-8'))
-                output(inspect_sdk_turn(query['executable'],ROOT,query['thread_id'],query['turn_id']))
+                reader = inspect_app_server_turn if query.get('backend') == 'app_server' else inspect_sdk_turn
+                output(reader(query['executable'],ROOT,query['thread_id'],query['turn_id']))
                 return 0
             except Exception:
                 return 2

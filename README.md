@@ -20,6 +20,7 @@
    - 仅保留静默 `PreToolUse` Hook：无文本输出、零模型上下文注入，仅用于当前窗口会话绑定与本插件只读查询工具的免弹窗放行。
 2. **Antigravity → Codex 子 Agent 与会话读取**
    - 通过纯标准库 stdio MCP 服务（`antigravity-efficiency_codex`）提供 `codex_run`、`codex_start`、`codex_wait`、`codex_status`、`codex_cancel`、`codex_receipt`、`codex_list_threads`（支持合并 Codex Desktop 线程）与 `codex_read_session`（只读读取 Codex 子 Agent 或 Desktop 会话记录）。
+   - 默认通过纯标准库 `app_server` 后端（`codex app-server --stdio`）创建交互式会话（`source: "vscode"`），新开的子 Agent 会话原生实时同步显示在 Codex Desktop 左侧列表中；同时保留 `cli`（`codex exec`）与 `sdk` 后端可选。
    - 内置 `codex_panel`（`ui://antigravity-efficiency/monitor.html`）实时监控侧边栏与桌面端队列跟进。
 3. **Codex → Antigravity Desktop 原生官方 Sidecar 桥接**
    - 内置符合官方文档的 Plugin Sidecar（`sidecars/bridge/sidecar.json`），由 Antigravity Desktop App 自身托管启动，直接调用官方 `product.v1.ConversationService` 与 `agentapi`。

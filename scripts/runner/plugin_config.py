@@ -54,7 +54,7 @@ def load_config(root=ROOT):
     path = user_path()
     value = merge(read_object(root / 'config/plugin.defaults.json'), read_object(path, {}))
     codex = value['codex']
-    if codex['defaultBackend'] not in {'cli', 'sdk'}:
+    if codex['defaultBackend'] not in {'app_server', 'cli', 'sdk'}:
         raise ValueError('invalid defaultBackend')
     if codex['defaultSandbox'] not in {'workspace-write', 'read-only'}:
         raise ValueError('invalid defaultSandbox')

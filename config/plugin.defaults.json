@@ -1,6 +1,6 @@
 {
   "codex": {
-    "defaultBackend": "cli",
+    "defaultBackend": "app_server",
     "defaultSandbox": "workspace-write",
     "defaultTimeoutSeconds": null,
     "maxParallelLanes": 10,

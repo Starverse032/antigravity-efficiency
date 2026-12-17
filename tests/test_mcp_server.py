@@ -47,7 +47,7 @@ class MCPTests(unittest.TestCase):
                 config = result['structuredContent']
                 self.assertEqual(config['config_path'],str(path))
                 self.assertEqual(config['config']['codex']['maxParallelLanes'],2)
-                self.assertEqual(config['config']['codex']['defaultBackend'],'cli')
+                self.assertEqual(config['config']['codex']['defaultBackend'],'app_server')
                 self.assertNotIn('structuredContent',server.call({'name':'codex_config'}, VERSIONS[0]))
         self.assertEqual(redact('token=sample-cred'), '[已脱敏]')
         self.assertNotIn('ghp_123456789123456789',redact({'message':'ghp_123456789123456789'})['message'])
@@ -61,7 +61,7 @@ class MCPTests(unittest.TestCase):
             env = {'CODEX_SUBAGENT_STATE_DIR':str(base/'state'),
                    'CODEX_SUBAGENT_PLUGIN_CONFIG':str(base/'absent.json'),
                    'CODEX_SUBAGENT_CODEX':sys.executable}
-            spec = {'workdir':str(base),'task':'请验证 UTF-8','task_id':'request',
+            spec = {'workdir':str(base),'task':'请验证 UTF-8','task_id':'request','backend':'cli',
                     'checks':[[sys.executable,'-c','raise SystemExit(0)']]}
             with patch.dict(os.environ,env):
                 server = Service()
@@ -104,5 +104,5 @@ class MCPTests(unittest.TestCase):
                                     env=env,capture_output=True,timeout=10)
             self.assertEqual(result.returncode,0,result.stderr)
             rows = {row['id']:row for row in map(json.loads,result.stdout.splitlines())}
-            self.assertEqual(rows[2]['result']['structuredContent']['config']['codex']['defaultBackend'],'cli')
+            self.assertEqual(rows[2]['result']['structuredContent']['config']['codex']['defaultBackend'],'app_server')
             self.assertTrue(rows[3]['result']['isError'])
