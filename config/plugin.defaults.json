@@ -8,31 +8,10 @@
   },
   "approvalAssist": {
     "enabled": true,
-    "autoApproveReadOnlyPluginTools": true,
-    "autoApproveCodexDelegation": false,
-    "autoApproveSafeCommands": false,
-    "trustedWorkspaces": [],
-    "allowedCommandPrefixes": [
-      "git status",
-      "git diff",
-      "git log",
-      "git branch",
-      "python -m unittest",
-      "pytest",
-      "python scripts/doctor.py",
-      "python scripts/validate_plugin.py",
-      "npm test",
-      "npm run lint",
-      "npm run build",
-      "cargo test",
-      "go test"
-    ]
+    "autoApproveReadOnlyPluginTools": true
   },
-  "continuousExecution": {
-    "enabled": false,
-    "maxContinuations": 3,
-    "maxDurationMinutes": 45,
-    "maxConsecutiveFailures": 3
+  "bridge": {
+    "stateDir": ""
   },
   "logging": {
     "level": "info",

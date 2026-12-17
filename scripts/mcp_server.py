@@ -13,6 +13,11 @@ import time
 
 sys.dont_write_bytecode = True
 from runner import VERSION, cli
+from runner.bridge_store import (
+    match_antigravity_project_id,
+    upsert_project as bridge_upsert_project,
+    upsert_session as bridge_upsert_session,
+)
 from runner.dispatch import list_threads, read_state, receipt_path, state_dir, tables as dispatch_tables
 from runner.monitor import (
     _lookup_codex_metadata_by_threads,
@@ -20,10 +25,12 @@ from runner.monitor import (
     collect_monitor_snapshot,
     enrich_thread_with_desktop,
     format_panel_summary_text,
+    list_desktop_threads_for_workdir,
     panel_conversation_id,
     panel_followup_target,
     path_normkey,
     queue_codex_message,
+    read_codex_session_transcript,
     read_session_detail,
     render_monitor_html,
     safe_read_json,
@@ -31,7 +38,6 @@ from runner.monitor import (
 )
 from runner.plugin_config import load_config, redact
 from runner.store import TERMINAL, plain_directory
-from runner.task_state import ACTIONS, FIELDS, Tasks
 
 VERSIONS = ('2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25')
 PANEL_URI = 'ui://antigravity-efficiency/monitor.html'
@@ -116,23 +122,24 @@ def definition(name, description, properties, required=(), readonly=False, meta=
 
 
 TOOLS = {tool['name']: tool for tool in (
-    definition('codex_run', '同步执行 Codex 任务，返回验收回执。', RUN_FIELDS, ('workdir', 'task')),
-    definition('codex_start', '后台派发 Codex 任务，返回接单回执。', RUN_FIELDS, ('workdir', 'task')),
-    definition('codex_wait', '有界等待。超时后原任务继续运行。', {**RUN_PATH, 'timeout': integer(0, 300)}, RUN_PATH, True),
-    definition('codex_receipt', 'Read admission and status for one known run ID; no launches, paths, or conversation content.',
+    definition('codex_run', 'Synchronously execute a Codex task and return the execution receipt.', RUN_FIELDS, ('workdir', 'task')),
+    definition('codex_start', 'Start a Codex task in the background and return the run handle.', RUN_FIELDS, ('workdir', 'task')),
+    definition('codex_wait', 'Wait up to timeout seconds for a background Codex run.', {**RUN_PATH, 'timeout': integer(0, 300)}, RUN_PATH, True),
+    definition('codex_receipt', 'Read admission and status for one known run ID.',
                {'run_id': STRING}, ('run_id',), readonly=True),
-    definition('codex_status', '查询运行状态和进度。', RUN_PATH, RUN_PATH, True),
-    definition('codex_cancel', '请求取消指定运行并保留进度。', RUN_PATH, RUN_PATH, meta=APP_VISIBLE_META),
-    definition('codex_list_threads', '列出已登记的 Codex 线程。', {'workdir': STRING, 'limit': integer(1, 1000)}, readonly=True),
-    definition('codex_doctor', '检查插件、配置和本地 Codex CLI。', {'refresh': BOOL}, readonly=True),
-    definition('codex_task_state', '显式管理会话的持续执行状态。',
-               {'action': choice(sorted(ACTIONS)), 'conversation_id': STRING, 'goal': STRING,
-                **dict.fromkeys(FIELDS, STRINGS), 'max_continuations': integer(0, 10000)},
-               ('action', 'conversation_id')),
-    definition('codex_config', '只读查询生效配置。', {}, readonly=True),
-    definition('codex_panel', '打开 Codex 子 Agent 监控侧边栏（默认仅显示当前 Antigravity 会话子 Agent，支持手动切换全部）。', PANEL_LAUNCH_FIELDS, readonly=True, meta=PANEL_META),
-    definition('codex_panel_data', '仅供监控面板 UI 轮询读取子 Agent 实时状态与 Harness 会话详情。', PANEL_DATA_FIELDS, ('action',), readonly=True, meta=PANEL_DATA_META),
-    definition('codex_panel_send', '仅供监控面板底栏输入框在不抢锁的前提下介入子 Agent 会话。', PANEL_SEND_FIELDS, ('prompt', 'run_dir', 'thread_id'), readonly=False, meta=PANEL_DATA_META),
+    definition('codex_status', 'Query run status and progress for a Codex run directory.', RUN_PATH, RUN_PATH, True),
+    definition('codex_cancel', 'Request cancellation for a running Codex task.', RUN_PATH, RUN_PATH, meta=APP_VISIBLE_META),
+    definition('codex_list_threads', 'List Codex threads registered by subagents or Codex Desktop in a workspace.',
+               {'workdir': STRING, 'limit': integer(1, 1000), 'include_desktop': BOOL}, readonly=True),
+    definition('codex_read_session', 'Read turns and metadata from a Codex subagent or Codex Desktop session.',
+               {'thread_id': OPTIONAL_STRING, 'run_dir': OPTIONAL_STRING, 'workdir': OPTIONAL_STRING,
+                'max_turns': integer(1, 100), 'include_tool_calls': BOOL},
+               readonly=True),
+    definition('codex_doctor', 'Inspect plugin configuration, bridge sidecar, and Codex CLI availability.', {'refresh': BOOL}, readonly=True),
+    definition('codex_config', 'Read effective plugin configuration and shared state paths.', {}, readonly=True),
+    definition('codex_panel', 'Open the Codex subagent monitor panel.', PANEL_LAUNCH_FIELDS, readonly=True, meta=PANEL_META),
+    definition('codex_panel_data', 'Read snapshot and session detail for the monitor UI.', PANEL_DATA_FIELDS, ('action',), readonly=True, meta=PANEL_DATA_META),
+    definition('codex_panel_send', 'Send a follow-up message from the monitor UI without breaking writer locks.', PANEL_SEND_FIELDS, ('prompt', 'run_dir', 'thread_id'), readonly=False, meta=PANEL_DATA_META),
 )}
 
 
@@ -228,26 +235,46 @@ class Service:
             return self.doctor(fields.get('refresh', False))
         config, path = loaded if loaded is not None else load_config()
         defaults = config['codex']
+        bridge_dir = (config.get('bridge') or {}).get('stateDir') or None
         shared = state_dir(defaults['stateDir'] or None)
         if name == 'codex_receipt':
             return read_receipt(shared, fields['run_id'])
         if name == 'codex_config':
             return {'config': config, 'config_path': str(path), 'state_dir': str(shared)}
-        if name == 'codex_task_state':
-            args = dict(fields)
-            action, conversation = args.pop('action'), args.pop('conversation_id')
-            state = Tasks().command(action, conversation, config['continuousExecution'], **args)
-            return {'state': state}
+        if name == 'codex_read_session':
+            if not (fields.get('thread_id') or '').strip() and not (fields.get('run_dir') or '').strip():
+                raise ValueError('provide thread_id or run_dir')
+            workdir = cli.absolute(fields['workdir']) if (fields.get('workdir') or '').strip() else None
+            return read_codex_session_transcript(
+                shared,
+                thread_id=(fields.get('thread_id') or '').strip(),
+                run_dir=(fields.get('run_dir') or '').strip(),
+                workdir=str(workdir) if workdir else None,
+                max_turns=fields.get('max_turns', 30),
+                include_tool_calls=bool(fields.get('include_tool_calls', False)),
+            )
         if name == 'codex_list_threads':
             workdir = cli.absolute(fields['workdir']) if fields.get('workdir') else None
-            rows = list_threads(shared, workdir, fields.get('limit', 20))
+            limit = fields.get('limit', 20)
+            rows = list_threads(shared, workdir, limit)
             enriched = []
+            seen_tids = set()
             for row in rows:
+                tid = row.get('thread_id') or ''
+                if tid:
+                    seen_tids.add(tid.casefold())
                 extra = enrich_thread_with_desktop(
-                    shared, row.get('thread_id'),
+                    shared, tid,
                     baseline_updated_at=float(row.get('updated_at') or 0.0),
                 )
-                enriched.append({**row, **extra})
+                enriched.append({**row, 'source': 'subagent', **extra})
+            if fields.get('include_desktop', True) and len(enriched) < limit:
+                for drow in list_desktop_threads_for_workdir(codex_home_dir(), str(workdir) if workdir else None, limit=limit):
+                    if drow['thread_id'].casefold() in seen_tids:
+                        continue
+                    enriched.append(drow)
+                    if len(enriched) >= limit:
+                        break
             return {'threads': enriched}
         if name in {'codex_panel', 'codex_panel_data'}:
             workdir = cli.absolute(fields['workdir']) if (fields.get('workdir') or '').strip() else None
@@ -269,10 +296,12 @@ class Service:
         if name == 'codex_panel_send':
             return self.panel_send(fields, defaults, shared)
         if name in {'codex_run', 'codex_start'}:
-            return self.submit(name, fields, defaults, shared)
+            return self.submit(name, fields, defaults, shared, bridge_dir=bridge_dir)
         run = shared_run(fields['run_dir'], shared)
         if name == 'codex_wait':
-            return cli.wait_result(run, fields.get('timeout', 60), stop_wait=self.closed)
+            res = cli.wait_result(run, fields.get('timeout', 60), stop_wait=self.closed)
+            self._sync_bridge_run(run, res, bridge_dir)
+            return res
         if name == 'codex_cancel':
             return cli.cancel_run(run)
         result = cli.read_result(run)
@@ -353,7 +382,36 @@ class Service:
                 'delivery': 'dispatch_queue' if active_on_thread else 'subagent_started',
                 'writer_lock': lock_state}
 
-    def submit(self, name, fields, defaults, shared, *, bound_origin=False):
+    def _sync_bridge_run(self, run, result, bridge_dir, *, parent_conv=''):
+        try:
+            req = safe_read_json(run / 'request.json', {}) or {}
+            workdir = str(req.get('workdir') or '')
+            sid = str((result or {}).get('thread_id') or req.get('resume') or (result or {}).get('run_id') or run.name)
+            if workdir:
+                ag_pid = match_antigravity_project_id(workdir, explicit_dir=bridge_dir)
+                bridge_upsert_project(
+                    workdir,
+                    antigravity_project_id=ag_pid,
+                    codex_project_id=str(req.get('codex_project_id') or ''),
+                    explicit_dir=bridge_dir,
+                )
+            bridge_upsert_session(
+                'codex',
+                sid,
+                parent_host='antigravity' if parent_conv else '',
+                parent_session_id=parent_conv,
+                workdir=workdir,
+                lane=str(req.get('lane') or ''),
+                status=str((result or {}).get('status') or ''),
+                backend=str(req.get('backend') or 'cli'),
+                run_dir=str(run),
+                model=str(req.get('model') or ''),
+                explicit_dir=bridge_dir,
+            )
+        except Exception:
+            pass
+
+    def submit(self, name, fields, defaults, shared, *, bound_origin=False, bridge_dir=None):
         if fields.get('resume') and not bound_origin:
             tid = str(uuid.UUID(fields['resume']))
             lock = writer_lock_status(codex_home_dir(), tid)
@@ -380,8 +438,11 @@ class Service:
             conversation_id=conversation.strip() if conversation is not None else None,
         )
         if name == 'codex_run':
-            return cli.wait_result(run, stop_wait=self.closed)
+            res = cli.wait_result(run, stop_wait=self.closed)
+            self._sync_bridge_run(run, res, bridge_dir, parent_conv=(conversation or '').strip())
+            return res
         result = cli.read_result(run)
+        self._sync_bridge_run(run, result, bridge_dir, parent_conv=(conversation or '').strip())
         return {**{key: result.get(key) for key in ('status','run_id','run_dir','thread_id','errors')},
                 'accepted': accepted}
 

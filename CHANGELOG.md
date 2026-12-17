@@ -1,5 +1,12 @@
 # 变更记录
 
+## 5.0.0-preview.1
+
+- **纯工具化改造（零内置提示词）**：彻底删除 `skills/`、`agents/`、`suggestedPrompts`、协作指引模板、`continuousExecution`（`Stop`/`PostToolUse` 续跑门控与 `codex_task_state`）以及 Git 推送附加说明（`push_note`）。保留纯静默 `PreToolUse` Hook，仅用于绑定当前会话 ID 与自动放行插件只读查询工具，不向模型注入任何文本。
+- **跨 Harness 共享状态与项目串联**：新增共享纯标准库 SQLite 桥接层 `runner/bridge_store.py`（`~/.agent-bridge/bridge-v1.sqlite3`），按规范化工作区路径串联 Antigravity 与 Codex 会话与项目。
+- **双向读取 Codex 会话**：新增只读 MCP 工具 `codex_read_session`，并增强 `codex_list_threads`（支持合并 Codex Desktop 同工作区线程）。
+- **官方 Antigravity Desktop Sidecar 桥接**：新增 `sidecars/bridge/` 与 `scripts/setup_bridge.py`，通过官方 `ConversationService` 与 `agentapi` 供 Codex 原生拉起并同步 Antigravity Desktop 会话（无反代、无凭证抽取）。
+
 ## 4.2.0-preview.4
 
 - 修复新版 Codex Desktop 使用受管只读策略时，Antigravity 侧栏误判权限并拒绝跟进的问题。

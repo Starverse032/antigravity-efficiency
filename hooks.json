@@ -2,7 +2,7 @@
   "antigravity-efficiency": {
     "PreToolUse": [
       {
-        "matcher": "run_command|call_mcp_tool|.*antigravity-efficiency.*|.*codex-subagent.*",
+        "matcher": "call_mcp_tool|.*antigravity-efficiency.*",
         "hooks": [
           {
             "type": "command",
@@ -10,25 +10,6 @@
             "timeout": 5
           }
         ]
-      }
-    ],
-    "PostToolUse": [
-      {
-        "matcher": "run_command|call_mcp_tool|.*antigravity-efficiency.*|.*codex-subagent.*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python ./scripts/plugin_hooks.py PostToolUse",
-            "timeout": 5
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "type": "command",
-        "command": "python ./scripts/plugin_hooks.py Stop",
-        "timeout": 5
       }
     ]
   }

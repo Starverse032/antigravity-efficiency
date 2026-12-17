@@ -35,7 +35,6 @@ PANEL_HTML_CACHE: dict[str, tuple[tuple[int, int], str]] = {}
 ROLLOUT_CACHE: dict[str, tuple[int, int, list[dict]]] = {}
 LINKS_DB = 'monitor-links.sqlite3'
 LINKS_SCHEMA_VERSION = 2
-PUSH_NOTE_LIFETIME = 600  # seconds visible; stale rows pruned on the next write
 
 INTERNAL_PROMPT_TAIL_RE = re.compile(
     r'\n+Put exported deliverables inside this run-owned directory:[\s\S]*$',
@@ -246,15 +245,6 @@ def _init_links_db(db: sqlite3.Connection) -> None:
             workdir TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS push_notes (
-            conversation_key TEXT NOT NULL,
-            call_key TEXT NOT NULL,
-            workspace_key TEXT NOT NULL,
-            observed REAL NOT NULL,
-            title TEXT NOT NULL,
-            detail TEXT NOT NULL,
-            PRIMARY KEY(conversation_key, call_key)
-        );
         CREATE INDEX IF NOT EXISTS idx_run_links_conv ON run_links(conversation_id, created_at DESC);
         PRAGMA user_version = {LINKS_SCHEMA_VERSION};
     ''')
@@ -295,50 +285,6 @@ def panel_conversation_id(value: str | None) -> str:
     if not isinstance(value, str) or len(value) > 240 or any(ord(char) < 32 for char in value):
         return ''
     return value.strip()
-
-
-def record_push_note(shared_state: Path, payload: dict, note: dict) -> None:
-    """Store only fixed-vocabulary text for a native call. Never log the shell line."""
-    conv = panel_conversation_id(payload.get('conversationId'))
-    call = payload['toolCall']
-    call_id = call.get('id')
-    if not conv or not isinstance(call_id, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,160}', call_id):
-        return
-    args = call['args']
-    cwd = args.get('Cwd', args.get('cwd', payload.get('cwd', '')))
-    workspace = path_normkey(cwd) if isinstance(cwd, str) and os.path.isabs(cwd) else ''
-    now = time.time()
-    with _links_tx(shared_state) as db:
-        db.execute('DELETE FROM push_notes WHERE observed < ?', (now - PUSH_NOTE_LIFETIME,))
-        db.execute('INSERT OR IGNORE INTO push_notes VALUES(?,?,?,?,?,?)',
-                   (_prompt_digest(conv), _prompt_digest(call_id), _prompt_digest(workspace),
-                    now, note['title'], note['text']))
-        db.execute('DELETE FROM push_notes WHERE rowid IN (SELECT rowid FROM push_notes '
-                   'ORDER BY observed DESC, rowid DESC LIMIT -1 OFFSET 64)')
-
-
-def latest_push_note(shared_state: Path, conversation: str, workspace: str):
-    """Return only the latest recent note for exactly this requested conversation."""
-    if not conversation:
-        return None
-    try:
-        with _links_ro(shared_state) as db:
-            if db is None or db.execute('PRAGMA user_version').fetchone()[0] < 2:
-                return None
-            now = time.time()
-            row = db.execute(
-                'SELECT title,detail,observed FROM push_notes WHERE conversation_key=? '
-                'AND observed BETWEEN ? AND ? ' + ('AND workspace_key=? ' if workspace else '') +
-                'ORDER BY observed DESC, rowid DESC LIMIT 1',
-                (_prompt_digest(conversation), now-PUSH_NOTE_LIFETIME, now,
-                 *((_prompt_digest(workspace),) if workspace else ())),
-            ).fetchone()
-            if row:
-                return {'for_conversation': conversation, 'title':row['title'], 'text':row['detail'],
-                        'observed_at':row['observed']}
-    except (OSError, sqlite3.Error, ValueError):
-        pass
-    return None
 
 
 def record_hook_pre_tool_use(shared_state: Path, payload: dict) -> None:
@@ -1642,10 +1588,6 @@ def collect_monitor_snapshot(
         'has_more': len(matching) > len(shown) or len(records) > max(limit * 8, 250),
         'runs': shown, 'review': _review_projection(effective_scope, owner, review[:max(limit, 40)]),
     }
-    if effective_scope == 'current':
-        note = latest_push_note(shared_state, conversation, workspace)
-        if note:
-            snapshot['push_note'] = note  # never binds or authorizes a Codex run
     return redact(snapshot, additional=True)
 
 
@@ -1792,3 +1734,162 @@ def format_panel_summary_text(snapshot: dict) -> str:
         verification = labels.get(receipt.get('verification_status'), '验收未知')
         lines.append(f"- {row['status']} · {verification} · {row.get('display_title', '')}")
     return '\n'.join(lines)
+
+
+def list_desktop_threads_for_workdir(
+    codex_home: Path,
+    workdir: str | None = None,
+    *,
+    limit: int = 20,
+) -> list[dict]:
+    """Read-only enumeration of Codex Desktop threads filtered to a project workdir."""
+    db_path = codex_home / 'state_5.sqlite'
+    if not db_path.is_file():
+        return []
+    target_key = path_normkey(workdir) if workdir else ''
+    results: list[dict] = []
+    try:
+        with closing(_open_codex_sqlite_ro(db_path)) as conn:
+            existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'threads' not in existing:
+                return []
+            rows = conn.execute(
+                '''SELECT id, rollout_path, updated_at, updated_at_ms, created_at, created_at_ms,
+                          cwd, name, title, model, reasoning_effort, project_id, git_branch
+                   FROM threads ORDER BY COALESCE(updated_at_ms, updated_at, 0) DESC LIMIT ?''',
+                (max(1, min(int(limit or 20) * 6, 500)),),
+            ).fetchall()
+            for row in rows:
+                cwd = normalize_fs_path(row['cwd'])
+                if target_key and path_normkey(cwd) != target_key:
+                    continue
+                tid = str(row['id'] or '')
+                if not tid:
+                    continue
+                results.append({
+                    'thread_id': tid,
+                    'workdir': cwd,
+                    'title': short_text(str(row['name'] or row['title'] or ''), 120),
+                    'model': str(row['model'] or ''),
+                    'reasoning_effort': str(row['reasoning_effort'] or ''),
+                    'project_id': str(row['project_id'] or ''),
+                    'git_branch': str(row['git_branch'] or ''),
+                    'updated_at': to_epoch_seconds(row['updated_at_ms']) or to_epoch_seconds(row['updated_at']) or 0.0,
+                    'source': 'codex-desktop',
+                    'writer_lock': writer_lock_status(codex_home, tid),
+                })
+                if len(results) >= limit:
+                    break
+    except sqlite3.Error:
+        return []
+    return results
+
+
+def read_codex_session_transcript(
+    shared_state: Path,
+    *,
+    codex_home: Path | None = None,
+    thread_id: str = '',
+    run_dir: str = '',
+    workdir: str | None = None,
+    max_turns: int = 30,
+    include_tool_calls: bool = False,
+) -> dict:
+    """Read-only Codex session transcript reader across subagent runs and Codex Desktop rollouts."""
+    chome = codex_home or codex_home_dir()
+    tid = str(thread_id or '').strip()
+    if tid and not VALID_THREAD_ID.fullmatch(tid):
+        raise ValueError('invalid thread_id format')
+    target_workdir = path_normkey(workdir) if workdir else ''
+
+    runs = _load_panel_runs(shared_state, workdir=target_workdir)
+    matched_runs: list[PanelRun] = []
+    if run_dir:
+        resolved_run = str(Path(run_dir).expanduser().resolve())
+        matched_runs = [r for r in runs if str(r.path) == resolved_run]
+        if matched_runs and not tid:
+            tid = matched_runs[0].thread_id
+    if not matched_runs and tid:
+        matched_runs = [r for r in runs if r.thread_id.casefold() == tid.casefold()]
+
+    desktop_meta: dict = {}
+    if tid:
+        desktop_meta = _lookup_codex_metadata_by_threads(chome, [tid]).get(tid) or {}
+        if target_workdir and desktop_meta and path_normkey(desktop_meta.get('cwd')) != target_workdir:
+            raise ValueError('thread_id does not belong to the specified workdir')
+
+    if not matched_runs and not desktop_meta:
+        raise ValueError('Codex session not found for the given thread_id or run_dir')
+
+    turns: list[dict] = []
+    seen_turns: set[str] = set()
+    changed_files: list[str] = []
+    session_workdir = desktop_meta.get('cwd') or (matched_runs[0].workdir if matched_runs else '')
+    session_status = 'unknown'
+
+    for row in sorted(matched_runs, key=lambda r: to_epoch_seconds(r.request.get('created_at')) or 0.0):
+        meta = _read_single_run(row, chome, codex_meta=desktop_meta)
+        parsed = _parse_runner_events_turn(row.path, meta, row.result)
+        session_status = meta.get('status') or session_status
+        for cf in (row.result.get('changed_files') or []):
+            if isinstance(cf, str) and cf not in changed_files:
+                changed_files.append(cf)
+        if row.result.get('turn_id'):
+            seen_turns.add(str(row.result['turn_id']))
+        turn_entry = {
+            'turn_id': str(row.result.get('turn_id') or parsed.get('run_id') or ''),
+            'source': 'subagent',
+            'status': parsed.get('status') or 'unknown',
+            'user_prompt': parsed.get('user_prompt') or '',
+            'assistant_reply': parsed.get('assistant_reply') or '',
+            'timestamp': parsed.get('reply_timestamp') or parsed.get('prompt_timestamp'),
+        }
+        if include_tool_calls:
+            turn_entry['steps'] = parsed.get('steps') or []
+        turns.append(turn_entry)
+
+    rollout_path = desktop_meta.get('rollout_path') if desktop_meta else None
+    if rollout_path is None and tid:
+        sessions_root = chome / 'sessions'
+        if sessions_root.is_dir():
+            matches = sorted(sessions_root.rglob(f'*{tid}*.jsonl'))
+            if matches:
+                rollout_path = matches[-1]
+    if rollout_path:
+        for turn in _parse_rollout_history(rollout_path):
+            turn_id = str(turn.get('turn_id') or '')
+            if turn_id and turn_id in seen_turns:
+                continue
+            if not (turn.get('user_prompt') or turn.get('assistant_reply')):
+                continue
+            status_val = 'cancelled' if turn.get('aborted') else ('ok' if turn.get('completed') else 'incomplete')
+            if not matched_runs:
+                session_status = status_val
+            entry = {
+                'turn_id': turn_id,
+                'source': 'desktop' if turn.get('trigger') != 'exec' else 'exec',
+                'status': status_val,
+                'user_prompt': clip_text(turn.get('user_prompt'), 12000),
+                'assistant_reply': clip_text(turn.get('assistant_reply'), 16000),
+                'timestamp': turn.get('completed_at') or turn.get('started_at'),
+            }
+            if include_tool_calls:
+                entry['steps'] = (turn.get('steps') or [])[-40:]
+            turns.append(entry)
+
+    turns.sort(key=lambda item: float(item.get('timestamp') or 0.0))
+    bounded = turns[-max(1, min(int(max_turns or 30), 100)):]
+    return redact({
+        'thread_id': tid,
+        'run_dir': str(matched_runs[-1].path) if matched_runs else '',
+        'workdir': session_workdir,
+        'title': desktop_meta.get('name') or desktop_meta.get('title') or (matched_runs[-1].request.get('lane') if matched_runs else ''),
+        'model': desktop_meta.get('model') or (matched_runs[-1].request.get('model') if matched_runs else ''),
+        'status': session_status,
+        'desktop_synced': bool(desktop_meta),
+        'writer_lock': writer_lock_status(chome, tid) if tid else 'unknown',
+        'changed_files': changed_files[:100],
+        'total_turns': len(turns),
+        'turns': bounded,
+    }, additional=True)
+

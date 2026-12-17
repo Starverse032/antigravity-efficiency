@@ -63,9 +63,6 @@ def load_config(root=ROOT):
         raise ValueError('defaultTimeoutSeconds must be between 1 and 3600')
     if not 1 <= codex['maxParallelLanes'] <= 10:
         raise ValueError('maxParallelLanes must be between 1 and 10')
-    limits = value['continuousExecution']
-    if limits['maxContinuations'] < 0 or min(limits['maxDurationMinutes'], limits['maxConsecutiveFailures']) < 1:
-        raise ValueError('invalid continuous execution limits')
     if value['logging']['level'] not in {'debug', 'info', 'warning', 'error'}:
         raise ValueError('invalid logging level')
     return value, path

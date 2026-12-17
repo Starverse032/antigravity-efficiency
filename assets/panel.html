@@ -46,10 +46,6 @@
     background:var(--sidebar-bg); border-right:1px solid var(--bd-subtle); }
   .sidebar-head { min-height:48px; display:flex; gap:8px; align-items:center; justify-content:space-between; padding:8px 10px 5px 16px; }
   .sidebar-brand { display:flex; align-items:center; gap:9px; font-weight:600; font-size:15px; }
-  .push-note { flex:none; color:var(--fg-2); margin:0 12px 6px; font-size:12px; }
-  .push-note summary { cursor:pointer; padding:3px 0; }
-  .push-note p { margin:4px 0; line-height:1.55; }
-  .push-note small { color:var(--fg-3); }
   .scope-bar { padding:0 10px 6px; }
   .scope-pill-btn { display:flex; width:100%; min-height:30px; align-items:center; padding:2px 7px; gap:8px; text-align:left; font-size:12px; }
   #scopeText { color:var(--fg-2); flex:1; }
@@ -224,11 +220,6 @@
     </div>
     <div class="sidebar-section-label"><span id="listSectionLabel">项目</span><span id="listUpdatedAt"></span></div>
     <div class="session-list" id="sessionList"></div>
-    <details class="push-note" id="pushNote" hidden>
-      <summary>最近的推送说明</summary>
-      <p id="pushNoteTitle"></p><p id="pushNoteText"></p>
-      <small>来自执行前事件，不表示正在等待审批，也不表示推送成功。请在原生窗口确认。</small>
-    </details>
     <div class="sidebar-foot"><span id="syncText">等待绑定</span><span id="activeConvHint"></span></div>
   </aside>
   <section class="main-pane" aria-label="子任务详情">
@@ -309,9 +300,6 @@
 
   const els = {
     root: document.getElementById('appRoot'),
-    pushNote: document.getElementById('pushNote'),
-    pushNoteTitle: document.getElementById('pushNoteTitle'),
-    pushNoteText: document.getElementById('pushNoteText'),
     searchToggleBtn: document.getElementById('searchToggleBtn'),
     searchClearBtn: document.getElementById('searchClearBtn'),
     searchInput: document.getElementById('searchInput'),
@@ -624,23 +612,12 @@
     return true;
   }
 
-  function renderPushNote(note) {
-    const visible = Boolean(note && state.scope === 'current' && state.viewConversationId &&
-      note.for_conversation === state.viewConversationId && typeof note.title === 'string' &&
-      typeof note.text === 'string' && Number.isFinite(note.observed_at));
-    els.pushNote.hidden = !visible;
-    if (!visible) els.pushNote.open = false;
-    els.pushNoteTitle.textContent = visible ? note.title + ' · ' + fmtClock(note.observed_at) : '';
-    els.pushNoteText.textContent = visible ? note.text : '';
-  }
-
   function setView(scope, conversationId = state.viewConversationId, workdir = state.viewWorkdir) {
     if (scope === state.scope && conversationId === state.viewConversationId && workdir === state.viewWorkdir) return;
     state.scope = scope;
     state.viewConversationId = conversationId;
     state.viewWorkdir = workdir;
     state.viewVersion += 1;
-    renderPushNote(null);
     state.limit = 40;
     state.snapshot = null;
     state.snapshotSig = '';
@@ -1155,7 +1132,6 @@
     if (!snap || typeof snap !== 'object' || snap.scope !== state.scope) return false;
     if (state.snapshot?.generated_at && snap.generated_at && snap.generated_at < state.snapshot.generated_at) return false;
     if (state.scope === 'current' && snap.active_conversation_id && snap.active_conversation_id !== state.viewConversationId) return false;
-    renderPushNote(snap.push_note);
     if (state.scope === 'current' && !hasBoundConversation(snap)) {
       selectTarget();
       state.snapshot = null;
@@ -1263,7 +1239,6 @@
         } catch (_) {
           if (!applies()) continue;
           state.readError = true;
-          renderPushNote(null);
           state.readFailures += 1;
           state.wantedDetail = false;
           renderConnectionNote();

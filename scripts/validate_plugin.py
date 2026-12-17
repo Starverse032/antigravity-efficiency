@@ -15,8 +15,8 @@ SCHEMA = 'https://antigravity.google/schemas/v1/plugin.json'
 TOP_LEVEL = {'$schema', 'name', 'displayName', 'version', 'description', 'logo',
              'suggestedPrompts', 'author', 'homepage', 'repository', 'disabled'}
 SEMVER = re.compile(r'(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?')
-EVENTS = {'PreToolUse', 'PostToolUse', 'Stop'}
-OPTIONAL_EVENTS = {'SessionStart'}
+EVENTS = {'PreToolUse'}
+OPTIONAL_EVENTS = set()
 
 
 def nonblank(value):
@@ -83,57 +83,25 @@ def manifest(root):
         demand(type(data['disabled']) is bool, 'disabled must be a boolean')
     logo = local_file(root, data.get('logo'))
     demand(logo.suffix.lower() in {'.svg', '.png', '.jpg', '.jpeg', '.webp'}, 'unsupported logo extension')
-    prompts = data.get('suggestedPrompts')
-    demand(isinstance(prompts, list) and 1 <= len(prompts) <= 3 and all(nonblank(p) for p in prompts),
-           'suggestedPrompts must contain 1–3 nonempty strings')
+    demand('suggestedPrompts' not in data, 'pure-tool plugin must not bundle suggestedPrompts')
     return name, version
 
 
-def skill(root, name='codex-subagent', version=None):
-    path = local_file(root, f'skills/{name}/SKILL.md')
-    raw = path.read_text(encoding='utf-8-sig')
-    match = re.match(r'\A---\r?\n(.*?)\r?\n---(?:\r?\n|$)', raw, re.S)
-    demand(match, 'skill must start with YAML frontmatter')
-    # Supported subset for this plugin: simple mappings and scalar strings.
-    fields = {}
-    metadata = {}
-    in_metadata = False
-    for line in match[1].splitlines():
-        if not line.strip() or line.lstrip().startswith('#'):
-            continue
-        item = re.fullmatch(r'(  )?([a-zA-Z][\w-]*):(?: +(.*))?', line)
-        demand(item, 'malformed skill frontmatter mapping')
-        indent, key, value = item.groups()
-        demand(not indent or in_metadata, 'unexpected indentation in frontmatter')
-        target = metadata if indent else fields
-        demand(key not in target, 'duplicate frontmatter key')
-        in_metadata = key == 'metadata' if not indent else in_metadata
-        if in_metadata and not indent:
-            demand(value is None, 'metadata must be a nested mapping')
-            target[key] = metadata
-            continue
-        demand(nonblank(value), 'frontmatter values must be nonempty scalars')
-        if value.startswith('"'):
-            value = json.loads(value)
-        elif value.startswith("'"):
-            demand(len(value) > 1 and value.endswith("'"), 'unbalanced YAML quotes')
-            value = value[1:-1].replace("''", "'")
-        else:
-            demand(not re.search(r'[:]\s|^[\[\]{},&*!>|@\x60#]', value), 'unsupported YAML scalar')
-        demand(nonblank(value), 'frontmatter values must be strings')
-        target[key] = value
-    demand(not fields.keys() - {'name', 'description', 'license', 'metadata', 'compatibility'},
-           'unknown skill frontmatter key')
-    demand(fields.get('name') == name and nonblank(fields.get('description')), 'invalid skill name or description')
-    demand(fields.get('license') == 'MIT' and nonblank(fields.get('compatibility')), 'missing license or compatibility')
-    demand(nonblank(metadata.get('version')) and (version is None or metadata['version'] == version),
-           'skill metadata version must match the manifest')
+def pure_tool_hygiene(root):
+    for forbidden in ('skills', 'rules', 'agents', 'references/agent-collaboration-guide.md', 'references/delegation-brief.md'):
+        path = root / forbidden
+        demand(not path.exists() and not path.is_symlink(), f'prompt/rule artifact must not exist: {forbidden}')
 
 
-def manual_guide(root):
-    path = root/'rules/AGENTS.md'
-    demand(not path.exists() and not path.is_symlink(), 'bundled always-on rule is not part of this release')
-    local_file(root, 'references/agent-collaboration-guide.md')
+def sidecar(root):
+    cfg = jsonc(root / 'sidecars/bridge/sidecar.json')
+    demand(nonblank(cfg.get('command')), 'sidecar command is required')
+    args = cfg.get('args')
+    demand(isinstance(args, list) and any(str(a).endswith('.py') for a in args), 'sidecar python entrypoint required')
+    script_arg = next(str(a) for a in args if str(a).endswith('.py'))
+    local_file(root, f'sidecars/bridge/{script_arg}')
+    policy = cfg.get('restart_policy', 'always')
+    demand(policy in {'always', 'on-failure', 'never'}, 'invalid sidecar restart_policy')
 
 
 def hooks(root, name='antigravity-efficiency'):
@@ -205,7 +173,7 @@ def handshake(root, script):
            'MCP server must declare resources capability for MCP App')
     tools = messages[1].get('result', {}).get('tools', [])
     expected = {'codex_run','codex_start','codex_wait','codex_status','codex_cancel',
-                'codex_list_threads','codex_doctor','codex_task_state','codex_config',
+                'codex_list_threads','codex_read_session','codex_doctor','codex_config',
                 'codex_panel','codex_panel_data','codex_panel_send','codex_receipt'}
     demand(len(tools) == len(expected) and {tool['name'] for tool in tools} == expected,
            'MCP server must expose the thirteen expected tools')
@@ -246,12 +214,12 @@ def inspect(root, probe=True):
             return None
 
     data = check('plugin.json', lambda: manifest(root))
-    name, version = data or ('antigravity-efficiency', None)
+    name, _version = data or ('antigravity-efficiency', None)
     if (root/'SKILL.md').exists():
         report.append({'name':'SKILL.md','status':'WARN','detail':'legacy root Skill is ignored by Antigravity'})
-    check('skills/codex-subagent/SKILL.md', lambda: skill(root,'codex-subagent',version))
-    check('manual collaboration guide (no bundled always-on rule)', lambda: manual_guide(root))
-    check('hooks.json', lambda: hooks(root, name))
+    check('pure-tool hygiene (no prompts/skills/rules)', lambda: pure_tool_hygiene(root))
+    check('sidecars/bridge/sidecar.json', lambda: sidecar(root))
+    check('hooks.json (silent PreToolUse only)', lambda: hooks(root, name))
     script = check('mcp_config.json', lambda: mcp(root))
     if probe and script:
         python = check('MCP initialize + tools/list + UI app (13 tools)', lambda: handshake(root,script))

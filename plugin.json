@@ -2,18 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antigravity-efficiency",
   "displayName": "Antigravity Efficiency",
-  "version": "4.2.0-preview.4",
-  "description": "面向 Google Antigravity 桌面客户端的多 Agent 协作与执行增强插件：提供本地 Codex MCP 委派、任务观察侧栏及运行验收回执；持续执行为手动选项。",
+  "version": "5.0.0-preview.1",
+  "description": "面向 Google Antigravity 的纯工具多 Agent 双向桥接插件：提供 Codex MCP 子 Agent 调度、只读会话读取、Codex 监控侧栏，以及供 Codex 调用本机 Antigravity Desktop 的官方 Sidecar 桥接。",
   "author": {
     "name": "Starverse032",
     "url": "https://github.com/Starverse032"
   },
   "homepage": "https://github.com/Starverse032/antigravity-efficiency",
   "repository": "https://github.com/Starverse032/antigravity-efficiency.git",
-  "logo": "assets/logo.svg",
-  "suggestedPrompts": [
-    "打开 Codex 监控侧边栏实时查看子 Agent 状态与会话",
-    "检查当前项目结构并用 Codex 协同完成复杂模块改造",
-    "运行 codex_doctor 诊断插件、桌面端同步与本地 Codex CLI 状态"
-  ]
+  "logo": "assets/logo.svg"
 }

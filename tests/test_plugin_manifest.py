@@ -19,7 +19,9 @@ class PluginManifestTests(unittest.TestCase):
         self.assertTrue(all(row['status'] == 'PASS' for row in result), result)
         self.assertTrue(any('13 tools' in row['name'] for row in result))
         self.assertFalse((ROOT/'rules/AGENTS.md').exists())
-        self.assertTrue((ROOT/'references/agent-collaboration-guide.md').is_file())
+        self.assertFalse((ROOT/'skills').exists())
+        self.assertFalse((ROOT/'references/agent-collaboration-guide.md').exists())
+        self.assertTrue((ROOT/'sidecars/bridge/sidecar.json').is_file())
 
     def test_jsonc_comments_and_trailing_commas(self):
         with tempfile.TemporaryDirectory(dir=ROOT/'tests/.work') as path:

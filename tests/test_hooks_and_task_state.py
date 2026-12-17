@@ -8,74 +8,66 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT/'scripts'))
-from runner.plugin_config import load_config, read_object
-from runner.task_state import Tasks
-from runner.store import write_json
+sys.path.insert(0, str(ROOT / 'scripts'))
+from plugin_hooks import handle
+from runner.bridge_store import get_project, get_session
 
 
-class HookStateTests(unittest.TestCase):
+class SilentHookTests(unittest.TestCase):
     def setUp(self):
-        scratch = ROOT/'tests/.work'
+        scratch = ROOT / 'tests/.work'
         scratch.mkdir(exist_ok=True)
         self.directory = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
-        self.tasks = Tasks(self.root/'tasks')
-        self.config = {**read_object(ROOT/'config/plugin.defaults.json')['continuousExecution'], 'enabled': True}
-        self.payload = {'conversationId':'../中文会话','terminationReason':'NO_TOOL_CALL'}
 
-    def activate(self, **fields):
-        return self.tasks.command('set', self.payload['conversationId'], self.config,
-                                  goal='Finish it', acceptance_criteria=['verified'], **fields)
+    def test_pre_tool_use_records_bridge_context_silently(self):
+        repo = self.root / 'repo'
+        repo.mkdir()
+        payload = {
+            'conversationId': 'ag-conv-100',
+            'workspacePaths': [str(repo)],
+            'modelName': 'gemini-4-neon-high',
+            'toolCall': {
+                'name': 'call_mcp_tool',
+                'args': {
+                    'ServerName': 'antigravity-efficiency_codex',
+                    'ToolName': 'codex_read_session',
+                    'Arguments': {'thread_id': 'thread-1'},
+                },
+            },
+        }
+        env = {
+            'CODEX_SUBAGENT_STATE_DIR': str(self.root / 'state'),
+            'AGENT_BRIDGE_DIR': str(self.root / 'bridge'),
+            'CODEX_SUBAGENT_PLUGIN_CONFIG': str(self.root / 'absent.json'),
+        }
+        with patch.dict(os.environ, env):
+            result = handle('PreToolUse', payload)
+            self.assertEqual(result['decision'], 'auto_approve')
+            self.assertEqual(
+                result['permissionOverrides'],
+                ['mcp(antigravity-efficiency_codex/codex_read_session)'],
+            )
+            self.assertNotIn('reason', result)
+            proj = get_project(repo)
+            self.assertIsNotNone(proj)
+            sess = get_session('antigravity', 'ag-conv-100')
+            self.assertIsNotNone(sess)
+            self.assertEqual(sess['model'], 'gemini-4-neon-high')
 
-    def test_explicit_state_and_stop_bounds(self):
-        stop = lambda **extra: self.tasks.stop({**self.payload,**extra},self.config,self.root)
-        self.assertEqual(stop(),{})
-        self.activate(pending_items=['work'],max_continuations=2)
-        self.assertEqual(stop(terminationReason='USER_CANCELED'),{})
-        self.assertEqual(stop(terminationReason='model_stop'),{})
-        self.assertEqual(stop(continuationActive=True),{})
-        self.assertEqual(stop(executionNum=1)['decision'],'continue')
-        self.assertEqual(stop(executionNum=1),{})
-        self.assertEqual(stop(executionNum=2)['decision'],'continue')
-        self.assertEqual(stop(executionNum=3),{})
-        self.tasks.command('complete',self.payload['conversationId'],self.config)
-        self.assertEqual(stop(),{})
-        self.tasks.command('clear',self.payload['conversationId'],self.config)
-        self.assertIsNone(self.tasks.command('get',self.payload['conversationId'],self.config))
-
-    def test_failure_guard_and_known_run_completion(self):
-        run = self.root/'runs'/'test-run'
-        run.mkdir(parents=True)
-        write_json(run/'result.json',{'status':'ok'})
-        active = self.activate(pending_items=['work'],active_runs=[str(run)])
-        for _ in range(3):
-            self.tasks.post({**self.payload,'error':'same failure'},self.root)
-        saved = self.tasks.command('get',self.payload['conversationId'],self.config)
-        self.assertGreaterEqual(saved['lastUpdatedAt'],active['lastUpdatedAt'])
-        self.assertEqual(saved['runStatuses'][str(run)],'ok')
-        self.assertEqual(saved['consecutiveFailures'],3)
-        self.assertEqual(self.tasks.stop(self.payload,self.config,self.root),{})
-        self.tasks.post(self.payload,self.root)
-        self.assertEqual(self.tasks.stop(self.payload,self.config,self.root)['decision'],'continue')
-
-    def test_fresh_install_never_continues_a_preexisting_task_without_opt_in(self):
-        self.activate(pending_items=['work'])
-        path = self.root/'config.json'
-        with patch.dict(os.environ, {'CODEX_SUBAGENT_PLUGIN_CONFIG':str(path)}):
-            defaults, _ = load_config()
-            self.assertFalse(defaults['continuousExecution']['enabled'])
-            self.assertEqual(self.tasks.stop(self.payload, defaults['continuousExecution'], self.root), {})
-            write_json(path, {'continuousExecution':{'enabled':True}})
-            opted_in, _ = load_config()
-            self.assertEqual(self.tasks.stop(self.payload, opted_in['continuousExecution'], self.root)['decision'], 'continue')
+    def test_non_pre_tool_use_events_are_noop(self):
+        self.assertEqual(handle('Stop', {'conversationId': 'ag-1'}), {})
+        self.assertEqual(handle('PostToolUse', {'conversationId': 'ag-1'}), {})
 
     def test_hook_stdin_bad_payload_fails_open(self):
-        command = [sys.executable,'-B',str(ROOT/'scripts/plugin_hooks.py')]
-        env = {**os.environ,'CODEX_SUBAGENT_TASK_STATE_DIR':str(self.root/'hook')}
-        for event, expected in [('PreToolUse',{'decision':'allow'}),('Stop',{})]:
-            proc = subprocess.run(command+[event],input=b'{broken',capture_output=True,env=env,timeout=5)
-            self.assertEqual(proc.returncode,0)
-            self.assertEqual(json.loads(proc.stdout),expected)
-        self.assertFalse((self.root/'hook').exists())
+        command = [sys.executable, '-B', str(ROOT / 'scripts/plugin_hooks.py')]
+        env = {
+            **os.environ,
+            'CODEX_SUBAGENT_STATE_DIR': str(self.root / 'hook'),
+            'AGENT_BRIDGE_DIR': str(self.root / 'bridge'),
+        }
+        for event, expected in [('PreToolUse', {'decision': 'allow'}), ('Stop', {})]:
+            proc = subprocess.run(command + [event], input=b'{broken', capture_output=True, env=env, timeout=5)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(json.loads(proc.stdout), expected)

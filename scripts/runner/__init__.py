@@ -1,2 +1,2 @@
-"""Task supervision, Codex adapters and independent verification."""
-VERSION = '4.2.0-preview.3'
+"""Task supervision, Codex adapters and cross-harness bridge."""
+VERSION = '5.0.0-preview.1'

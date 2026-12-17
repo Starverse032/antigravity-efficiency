@@ -310,19 +310,3 @@ test('known shared or unverified sandbox details cannot dispatch follow-ups', as
     assert.ok(h.requests.every((r) => r.name !== 'codex_panel_send'));
   }
 });
-
-test('push explanation is passive, may exist without a Codex binding, and clears across scopes', () => {
-  const h = fixture();
-  h.app.ontoolinput({arguments:{conversation_id:'conv-1'}});
-  const base = {scope:'current', generated_at:20, active_conversation_id:'', review:{binding:'unbound'}, runs:[]};
-  const note = {for_conversation:'conv-1', title:'官方调用前的说明', text:'未核实', observed_at:18};
-  h.panel.applySnapshot({...base,push_note:note});
-  assert.equal(h.get('pushNote').hidden, false);
-  assert.equal(h.get('pushNoteText').textContent, '未核实');
-  assert.equal(h.get('composerInput').disabled, true);
-  assert.equal(h.requests.length, 0);
-  h.app.ontoolinput({arguments:{conversation_id:'conv-2'}});
-  assert.equal(h.get('pushNote').hidden, true);
-  h.panel.applySnapshot({...base,push_note:note});
-  assert.equal(h.get('pushNote').hidden, true);
-});
