@@ -19,6 +19,7 @@ from runner.monitor import (
     collect_monitor_snapshot,
     extract_single_line_title,
     link_submitted_run,
+    list_desktop_threads_for_workdir,
     read_session_detail,
     record_hook_pre_tool_use,
     render_monitor_html,
@@ -574,3 +575,18 @@ class MonitorAndMcpAppTests(unittest.TestCase):
         self.assertEqual(rows[2]['result']['structuredContent']['snapshot']['counts']['visible_subagents'], 1)
         self.assertEqual(rows[3]['result']['structuredContent']['counts']['visible_subagents'], 2)
         self.assertEqual(rows[4]['result']['contents'][0]['mimeType'], 'text/html;profile=mcp-app')
+
+    def test_list_desktop_threads_excludes_subagent_sources(self):
+        with closing(sqlite3.connect(self.codex_home / 'state_5.sqlite')) as db, db:
+            db.execute(
+                '''INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model_provider, cwd, title,
+                   sandbox_policy, approval_mode, tokens_used, archived, first_user_message, model, reasoning_effort,
+                   thread_source, name, project_id, originator) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
+                ('internal-guardian-1', '', 100, 9999999999, '{"subagent":"review"}', 'openai', str(self.base / 'repo'),
+                 'Guardian review', '{"type":"read-only"}', 'never', 100, 0, 'Guardian review', 'gpt-6.2-sol', 'low',
+                 'subagent', 'Guardian review', None, 'codex_exec'),
+            )
+        rows = list_desktop_threads_for_workdir(self.codex_home, workdir=str(self.base / 'repo'), limit=20)
+        ids = [r['thread_id'] for r in rows]
+        self.assertIn(self.sub_thread, ids)
+        self.assertNotIn('internal-guardian-1', ids)

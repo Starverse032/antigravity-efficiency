@@ -1753,13 +1753,18 @@ def list_desktop_threads_for_workdir(
             existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if 'threads' not in existing:
                 return []
+            cols = {r[1] for r in conn.execute('PRAGMA table_info(threads)')}
+            has_source = 'source' in cols
+            select_source = ', source' if has_source else ''
             rows = conn.execute(
-                '''SELECT id, rollout_path, updated_at, updated_at_ms, created_at, created_at_ms,
-                          cwd, name, title, model, reasoning_effort, project_id, git_branch
+                f'''SELECT id, rollout_path, updated_at, updated_at_ms, created_at, created_at_ms,
+                          cwd, name, title, model, reasoning_effort, project_id, git_branch{select_source}
                    FROM threads ORDER BY COALESCE(updated_at_ms, updated_at, 0) DESC LIMIT ?''',
                 (max(1, min(int(limit or 20) * 6, 500)),),
             ).fetchall()
             for row in rows:
+                if has_source and str(row['source'] or '').strip().startswith('{"subagent":'):
+                    continue
                 cwd = normalize_fs_path(row['cwd'])
                 if target_key and path_normkey(cwd) != target_key:
                     continue

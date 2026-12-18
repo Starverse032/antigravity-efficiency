@@ -54,6 +54,7 @@ class SilentHookTests(unittest.TestCase):
             self.assertIsNotNone(proj)
             sess = get_session('antigravity', 'ag-conv-100')
             self.assertIsNotNone(sess)
+            self.assertEqual(sess['status'], 'ok')
             self.assertEqual(sess['model'], 'gemini-4-neon-high')
 
     def test_non_pre_tool_use_events_are_noop(self):

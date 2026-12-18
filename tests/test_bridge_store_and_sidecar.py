@@ -102,9 +102,9 @@ class BridgeStoreAndSidecarTests(unittest.TestCase):
         repo.mkdir()
         fake_agentapi = self.root / ('agentapi.cmd' if os.name == 'nt' else 'agentapi')
         if os.name == 'nt':
-            fake_agentapi.write_text('@echo off\necho sent-ok\n', encoding='utf-8')
+            fake_agentapi.write_text('@echo off\necho sent-ok %*\n', encoding='utf-8')
         else:
-            fake_agentapi.write_text('#!/bin/sh\necho sent-ok\n', encoding='utf-8')
+            fake_agentapi.write_text('#!/bin/sh\necho "sent-ok $*"\n', encoding='utf-8')
             fake_agentapi.chmod(0o755)
 
         env = {
@@ -145,11 +145,14 @@ class BridgeStoreAndSidecarTests(unittest.TestCase):
             job_send = enqueue_job('antigravity', 'send_message', {
                 'conversation_id': 'ag-created-42',
                 'prompt': 'Follow up now',
+                'title': 'Must Not Be Sent',
             }, explicit_dir=self.bridge)
             self.assertTrue(bridge_sidecar.process_one_job(str(self.bridge)))
             done_send = wait_job(job_send, timeout_s=2.0, explicit_dir=self.bridge)
             self.assertTrue(done_send['result']['sent'])
             self.assertIn('sent-ok', done_send['result']['output'])
+            self.assertIn('--as-user', done_send['result']['output'])
+            self.assertNotIn('--title', done_send['result']['output'])
 
         self.assertEqual(seen_requests[0][0], 'http://127.0.0.1:54321/product.v1.ConversationService/CreateConversation')
         self.assertEqual(seen_requests[0][2]['prompt'], [{'text': 'Check auth module'}])

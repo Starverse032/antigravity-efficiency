@@ -182,12 +182,9 @@ def _handle_send_message(payload: dict, bridge_dir: str | None) -> dict:
     if not conv_id or not prompt_text:
         raise ValueError("conversation_id and prompt are required")
     model = str(payload.get("model") or "").strip()
-    title = str(payload.get("title") or "").strip()
     cmd = ["send-message", "--as-user"]
     if model:
         cmd.append(f"--model={model}")
-    if title:
-        cmd.append(f"--title={title}")
     cmd.extend([conv_id, prompt_text])
     output = run_agentapi(cmd)
     upsert_session(

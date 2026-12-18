@@ -41,7 +41,7 @@ def _record_bridge_context(payload, bridge_state):
         'antigravity',
         conv_id,
         workdir=cwd,
-        status='running',
+        status='ok',
         backend='antigravity-host',
         model=str(payload.get('modelName') or ''),
         explicit_dir=bridge_state or None,
