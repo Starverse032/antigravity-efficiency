@@ -52,6 +52,8 @@ def parser():
     p.add_argument('--approval',choices=['never','approve-for-me','on-request'])
     for flag in ['danger','i-understand-risk','gen-image','ephemeral','require-git-repo','dry-run']:
         p.add_argument('--'+flag,action='store_true')
+    p.add_argument('--sync-desktop',action=argparse.BooleanOptionalAction,default=None,
+                   help='Sync thread visibility in Codex Desktop sidebar (default: false for new subagents, true when resuming)')
     for flag in ['timeout','image-count']:
         p.add_argument('--'+flag,type=int)
     for flag in ['run-root','run-dir','slug','schema','image-size','image-dir','resume','codex-path']:
@@ -232,6 +234,8 @@ def prepare(args, *, inline_spec=None):
         executable=resolve_runtime(args.codex_path or '',ROOT/'config/runtime.local.json')
     except (ValueError,OSError) as exc:
         raise ValueError(f'[FAIL] Codex CLI preflight: {exc}. Run scripts/doctor.py for details.') from exc
+    sync_opt=getattr(args,'sync_desktop',None)
+    sync_desktop=bool(args.resume) if sync_opt is None else bool(sync_opt)
     req={'run_id':run_id,'run_dir':str(run),'workdir':str(workdir),'backend':backend,
          'state_dir':str(shared),'task_id':args.task_id or '', 'add_dirs':extra_dirs,
          'requested_run_dir':str(run) if args.run_dir else '',
@@ -244,7 +248,7 @@ def prepare(args, *, inline_spec=None):
          'model_override':bool(args.model),
          'effort':effort,
          'sandbox':sandbox,'approval':approval,'danger':args.danger,'timeout_s':timeout,
-         'resume':args.resume or '','ephemeral':args.ephemeral,
+         'resume':args.resume or '','ephemeral':args.ephemeral,'sync_desktop':sync_desktop,
          'config':[*args.config,'features.multi_agent=false','features.multi_agent_v2=false'] if group else args.config,
          'codex_path':str(executable),
          'input_images':inputs,'gen_image':bool(gen_image),'image_count':count,'image_size':size,

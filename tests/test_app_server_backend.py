@@ -12,6 +12,7 @@ from runner.backends import (  # noqa: E402
     app_server_backend,
     app_server_command,
     inspect_app_server_turn,
+    set_app_server_thread_desktop_sync,
 )
 
 FAKE_APP_SERVER = r'''
@@ -130,6 +131,8 @@ for raw in sys.stdin:
                 }
             },
         })
+    elif method in ("thread/archive", "thread/unarchive"):
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "thread/unsubscribe":
         unsubscribed = True
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
@@ -230,7 +233,8 @@ class AppServerBackendTests(unittest.TestCase):
 
         sent = [json.loads(line) for line in rpc_log.read_text(encoding='utf-8').splitlines()]
         methods = [row.get('method') for row in sent]
-        self.assertEqual(methods, ['initialize', 'initialized', 'thread/start', 'thread/name/set', 'turn/start', 'thread/unsubscribe'])
+        self.assertEqual(methods, ['initialize', 'initialized', 'thread/start', 'thread/name/set', 'turn/start', 'thread/archive', 'thread/unsubscribe'])
+        self.assertFalse(state['desktop_synced'])
         start_params = next(r['params'] for r in sent if r.get('method') == 'thread/start')
         self.assertEqual(start_params['threadSource'], 'user')
         self.assertEqual(start_params['sandbox'], 'workspace-write')
@@ -281,6 +285,22 @@ class AppServerBackendTests(unittest.TestCase):
             state = app_server_backend(req, run, prompt='Continue work')
         self.assertEqual(state['status'], 'completed')
         self.assertEqual(state['thread_id'], '01a2842c-0000-7000-8000-000000000099')
+        self.assertTrue(state['desktop_synced'])
+        resume_sent = [json.loads(line).get('method') for line in rpc_log.read_text(encoding='utf-8').splitlines()]
+        self.assertIn('thread/unarchive', resume_sent)
+        self.assertNotIn('thread/archive', resume_sent)
+
+        # Manual toggle helper
+        with patch('runner.backends._AppServerClient') as mock_cls:
+            inst = mock_cls.return_value
+            res_sync = set_app_server_thread_desktop_sync('codex.exe', self.base, 't1', True)
+            self.assertTrue(res_sync['desktop_synced'])
+            self.assertFalse(res_sync['archived'])
+            inst.request.assert_any_call('thread/unarchive', {'threadId': 't1'}, timeout=15)
+            res_hide = set_app_server_thread_desktop_sync('codex.exe', self.base, 't1', False)
+            self.assertFalse(res_hide['desktop_synced'])
+            self.assertTrue(res_hide['archived'])
+            inst.request.assert_any_call('thread/archive', {'threadId': 't1'}, timeout=15)
 
         # Cancel flow
         run_cancel = self.base / 'run-cancel'

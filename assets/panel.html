@@ -801,11 +801,16 @@
     els.topbarLane.title = run?.workdir || '';
     els.topbarSync.hidden = !run;
     els.topbarSync.className = run?.writer_lock === 'locked' ? 'topbar-sync locked' : 'topbar-sync';
-    els.topbarSync.textContent = run ? executionState(run)[1] + (run.writer_lock === 'locked' ? ' · 桌面写锁' : '') : '';
+    els.topbarSync.textContent = run ? executionState(run)[1] +
+      (run.writer_lock === 'locked' ? ' · 桌面写锁' : (run.desktop_synced ? ' · 已同步桌面' : (run.thread_id ? ' · 仅面板' : ''))) : '';
     if (!run) { els.topbarActions.innerHTML = ''; return; }
 
     const caps = state.capabilities || {};
     let acts = '';
+    if (run.thread_id) {
+      acts += '<button type="button" id="btnToggleDesktopSync">' +
+        (run.desktop_synced ? '从 Codex 桌面隐藏' : '同步到 Codex 桌面') + '</button>';
+    }
     if (run.run_dir && !run.cancel_requested && ['running', 'queued', 'verifying'].includes(run.status)) {
       acts += '<button type="button" class="danger" id="btnCancelRun">取消运行</button>';
     }
@@ -826,6 +831,24 @@
     const version = state.selectionVersion;
     const sameRun = () => version === state.selectionVersion &&
       currentRun()?.run_dir === run.run_dir && currentRun()?.thread_id === run.thread_id;
+
+    document.getElementById('btnToggleDesktopSync')?.addEventListener('click', async () => {
+      const selected = currentRun();
+      if (!sameRun() || !selected?.thread_id) return;
+      close();
+      const targetSync = !selected.desktop_synced;
+      try {
+        const res = await app.callServerTool({
+          name: 'codex_sync_desktop',
+          arguments: { thread_id: selected.thread_id, run_dir: selected.run_dir || '', synced: targetSync },
+        });
+        if (res?.isError) throw new Error(res?.structuredContent?.errors?.[0] || '操作失败');
+        showToast(targetSync ? '已同步到 Codex 桌面端' : '已从 Codex 桌面端隐藏');
+        refreshVisible();
+      } catch (err) {
+        showToast('同步状态更新失败：' + (err?.message || String(err)));
+      }
+    });
 
     const btnCancel = document.getElementById('btnCancelRun');
     if (btnCancel) btnCancel.addEventListener('click', async () => {

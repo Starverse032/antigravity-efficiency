@@ -596,9 +596,10 @@ def _lookup_codex_metadata_by_threads(codex_home: Path, thread_ids: list[str]) -
             placeholders = ','.join('?' for _ in unique)
             columns = {column['name'] for column in conn.execute('PRAGMA table_info(threads)')}
             policy_column = 'sandbox_policy' if 'sandbox_policy' in columns else 'NULL AS sandbox_policy'
+            archived_column = 'archived' if 'archived' in columns else '0 AS archived'
             rows = conn.execute(
                 f'''SELECT id, rollout_path, updated_at, updated_at_ms, created_at, created_at_ms,
-                           cwd, name, title, model, reasoning_effort, tokens_used, project_id, git_branch, {policy_column}
+                           cwd, name, title, model, reasoning_effort, tokens_used, project_id, git_branch, {policy_column}, {archived_column}
                     FROM threads WHERE id IN ({placeholders})''',
                 unique,
             ).fetchall()
@@ -617,6 +618,7 @@ def _lookup_codex_metadata_by_threads(codex_home: Path, thread_ids: list[str]) -
                     'project_name': project_by_id.get(str(row['project_id'] or ''), ''),
                     'git_branch': str(row['git_branch'] or ''),
                     'sandbox': _desktop_sandbox(row['sandbox_policy'], row['cwd']),
+                    'archived': bool(row['archived']),
                     'rollout_path': rollout,
                     'updated_at': to_epoch_seconds(row['updated_at_ms']) or to_epoch_seconds(row['updated_at']) or 0.0,
                 }
@@ -1444,7 +1446,7 @@ def _read_single_run(
         'backend': str(req.get('backend') or 'cli'), 'model': str(req.get('model') or metadata.get('model') or ''),
         'effort': str(req.get('effort') or metadata.get('reasoning_effort') or ''),
         'sandbox': str(req.get('sandbox') or ''),
-        'ephemeral': ephemeral, 'desktop_synced': bool(metadata), 'desktop_synced_ahead': False,
+        'ephemeral': ephemeral, 'desktop_synced': bool(metadata) and not bool(metadata.get('archived')), 'desktop_synced_ahead': False,
         'project_id': str(res.get('codex_project_id') or metadata.get('project_id') or ''),
         'project_name': str(metadata.get('project_name') or ''), 'git_branch': str(metadata.get('git_branch') or ''),
         'writer_lock': lock_state, 'queued_count': 0, 'run_count': 1,
@@ -1755,15 +1757,18 @@ def list_desktop_threads_for_workdir(
                 return []
             cols = {r[1] for r in conn.execute('PRAGMA table_info(threads)')}
             has_source = 'source' in cols
-            select_source = ', source' if has_source else ''
+            has_archived = 'archived' in cols
+            extra_cols = (', source' if has_source else '') + (', archived' if has_archived else '')
             rows = conn.execute(
                 f'''SELECT id, rollout_path, updated_at, updated_at_ms, created_at, created_at_ms,
-                          cwd, name, title, model, reasoning_effort, project_id, git_branch{select_source}
+                          cwd, name, title, model, reasoning_effort, project_id, git_branch{extra_cols}
                    FROM threads ORDER BY COALESCE(updated_at_ms, updated_at, 0) DESC LIMIT ?''',
                 (max(1, min(int(limit or 20) * 6, 500)),),
             ).fetchall()
             for row in rows:
                 if has_source and str(row['source'] or '').strip().startswith('{"subagent":'):
+                    continue
+                if has_archived and row['archived']:
                     continue
                 cwd = normalize_fs_path(row['cwd'])
                 if target_key and path_normkey(cwd) != target_key:

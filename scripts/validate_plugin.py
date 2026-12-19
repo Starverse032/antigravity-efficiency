@@ -174,9 +174,9 @@ def handshake(root, script):
     tools = messages[1].get('result', {}).get('tools', [])
     expected = {'codex_run','codex_start','codex_wait','codex_status','codex_cancel',
                 'codex_list_threads','codex_read_session','codex_doctor','codex_config',
-                'codex_panel','codex_panel_data','codex_panel_send','codex_receipt'}
+                'codex_panel','codex_panel_data','codex_panel_send','codex_receipt','codex_sync_desktop'}
     demand(len(tools) == len(expected) and {tool['name'] for tool in tools} == expected,
-           'MCP server must expose the thirteen expected tools')
+           'MCP server must expose the fourteen expected tools')
     by_name = {tool['name']: tool for tool in tools}
     panel_meta = by_name['codex_panel'].get('_meta', {})
     demand(panel_meta.get('ui', {}).get('resourceUri') == 'ui://antigravity-efficiency/monitor.html',
@@ -222,7 +222,7 @@ def inspect(root, probe=True):
     check('hooks.json (silent PreToolUse only)', lambda: hooks(root, name))
     script = check('mcp_config.json', lambda: mcp(root))
     if probe and script:
-        python = check('MCP initialize + tools/list + UI app (13 tools)', lambda: handshake(root,script))
+        python = check('MCP initialize + tools/list + UI app (14 tools)', lambda: handshake(root,script))
         if python:
             report[-1]['detail'] = f'Python: {python}'
     return report

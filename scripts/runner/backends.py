@@ -442,6 +442,11 @@ def sdk_backend(req: dict, run: Path, *, schema=None, prompt=None) -> dict:
             if roots:
                 params['config'] = {'sandbox_workspace_write.writable_roots': list(dict.fromkeys(roots))}
         if req.get('resume'):
+            if sync_desktop:
+                try:
+                    client.request('thread/unarchive', {'threadId': req['resume']}, timeout=10)
+                except Exception:
+                    pass
             busy_deadline = time.monotonic() + 5
             delay = .25
             while True:
@@ -806,6 +811,31 @@ def inspect_app_server_turn(executable, workdir, thread_id, turn_id):
         client.close()
 
 
+def set_app_server_thread_desktop_sync(executable, workdir, thread_id: str, synced: bool) -> dict:
+    """Toggle Codex Desktop sidebar visibility using official thread/archive or thread/unarchive."""
+    client = _AppServerClient([str(executable), 'app-server', '--stdio'], str(workdir))
+    try:
+        client.start()
+        client.request('initialize', {
+            'clientInfo': {
+                'name': 'antigravity-efficiency',
+                'title': 'Antigravity Efficiency',
+                'version': VERSION,
+            }
+        })
+        client.notify('initialized')
+        method = 'thread/unarchive' if synced else 'thread/archive'
+        client.request(method, {'threadId': thread_id}, timeout=15)
+        return {
+            'status': 'ok',
+            'thread_id': thread_id,
+            'desktop_synced': bool(synced),
+            'archived': not bool(synced),
+        }
+    finally:
+        client.close()
+
+
 def app_server_backend(req: dict, run: Path, *, schema=None, prompt=None) -> dict:
     if schema is not None:
         write_json(run / 'response-schema.json', schema)
@@ -832,6 +862,7 @@ def app_server_backend(req: dict, run: Path, *, schema=None, prompt=None) -> dic
 
     watcher = threading.Thread(target=interrupt_watcher, daemon=True)
     prompt_text = prompt if prompt is not None else (run / 'prompt.md').read_text('utf-8')
+    sync_desktop = bool(req.get('resume')) if req.get('sync_desktop') is None else bool(req.get('sync_desktop'))
     try:
         client.start()
         client.request('initialize', {
@@ -861,6 +892,11 @@ def app_server_backend(req: dict, run: Path, *, schema=None, prompt=None) -> dic
                 thread_params['config'] = {'sandbox_workspace_write.writable_roots': list(dict.fromkeys(roots))}
 
         if req.get('resume'):
+            if sync_desktop:
+                try:
+                    client.request('thread/unarchive', {'threadId': req['resume']}, timeout=10)
+                except Exception:
+                    pass
             busy_deadline = time.monotonic() + 5
             delay = .25
             while True:
@@ -1004,7 +1040,23 @@ def app_server_backend(req: dict, run: Path, *, schema=None, prompt=None) -> dic
         (run / 'last-message.md').write_text(state['final_message'], encoding='utf-8')
     finally:
         done.set()
+        override_path = run / 'sync_desktop.override'
+        if override_path.is_file():
+            try:
+                raw_ov = override_path.read_text('utf-8').strip().lower()
+                if raw_ov in {'1', 'true', 'yes'}:
+                    sync_desktop = True
+                elif raw_ov in {'0', 'false', 'no'}:
+                    sync_desktop = False
+            except OSError:
+                pass
+        state['desktop_synced'] = bool(sync_desktop)
         if ids.get('thread'):
+            if not sync_desktop and not req.get('ephemeral'):
+                try:
+                    client.request('thread/archive', {'threadId': ids['thread']}, timeout=10)
+                except Exception as exc:
+                    state['warnings'].append(f'could not archive thread for panel-only mode: {exc}')
             try:
                 client.request('thread/unsubscribe', {'threadId': ids['thread']}, timeout=5)
             except Exception:

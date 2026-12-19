@@ -4,7 +4,7 @@ import json
 import sys
 
 sys.dont_write_bytecode = True
-from runner.bridge_store import match_antigravity_project_id, upsert_project, upsert_session
+from runner.bridge_store import get_session, match_antigravity_project_id, upsert_project, upsert_session
 from runner.dispatch import state_dir
 from runner.monitor import panel_conversation_id, record_hook_pre_tool_use
 from runner.plugin_config import load_config
@@ -56,9 +56,29 @@ def handle(event, payload):
     config, _ = load_config()
     shared = state_dir(config['codex']['stateDir'] or None)
     bridge_state = (config.get('bridge') or {}).get('stateDir') or None
-    _safe_track(record_hook_pre_tool_use, shared, payload)
-    _safe_track(_record_bridge_context, payload, bridge_state)
-    return pre_tool_use(payload, config)
+    call_name = str((payload.get('toolCall') or {}).get('name') or '')
+    conv_id = panel_conversation_id(payload.get('conversationId'))
+    sess = None
+    if conv_id:
+        try:
+            sess = get_session('antigravity', conv_id, explicit_dir=bridge_state or None)
+        except Exception:
+            sess = None
+    is_plugin_call = (
+        call_name == 'call_mcp_tool'
+        or 'codex' in call_name
+        or 'antigravity-efficiency' in call_name
+    )
+    if is_plugin_call:
+        _safe_track(record_hook_pre_tool_use, shared, payload)
+        if not (sess and sess.get('parent_host') == 'codex'):
+            _safe_track(_record_bridge_context, payload, bridge_state)
+    delegated_workdir = (
+        str(sess.get('workdir') or '')
+        if (sess and sess.get('parent_host') == 'codex')
+        else ''
+    )
+    return pre_tool_use(payload, config, delegated_workdir=delegated_workdir)
 
 
 def main():

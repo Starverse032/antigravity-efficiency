@@ -43,3 +43,33 @@ class PolicyTests(unittest.TestCase):
     def test_disabled_approval_assist_falls_back_to_allow(self):
         self.config['approvalAssist']['enabled'] = False
         self.assertEqual(self.mcp('codex_status'), {'decision': 'allow'})
+
+    def test_delegated_workdir_auto_approves_only_inside_workdir(self):
+        repo = ROOT / 'tests' / '.work' / 'policy_repo'
+        sibling = ROOT / 'tests' / '.work' / 'policy_repo2'
+        inside_file = repo / 'lab.py'
+        outside_file = sibling / 'secret.py'
+
+        res_in = pre_tool_use(
+            {'toolCall': {'name': 'edit_file', 'args': {'Path': str(inside_file)}}},
+            self.config,
+            delegated_workdir=str(repo),
+        )
+        self.assertEqual(res_in['decision'], 'auto_approve')
+        self.assertEqual(
+            res_in['permissionOverrides'],
+            [f'write_file({inside_file.resolve()})', f'edit_file({inside_file.resolve()})'],
+        )
+
+        res_out = pre_tool_use(
+            {'toolCall': {'name': 'edit_file', 'args': {'Path': str(outside_file)}}},
+            self.config,
+            delegated_workdir=str(repo),
+        )
+        self.assertEqual(res_out, {'decision': 'allow'})
+
+        res_normal = pre_tool_use(
+            {'toolCall': {'name': 'edit_file', 'args': {'Path': str(inside_file)}}},
+            self.config,
+        )
+        self.assertEqual(res_normal, {'decision': 'allow'})

@@ -379,15 +379,26 @@ def enqueue_job(
     *,
     explicit_dir: str | Path | None = None,
 ) -> str:
-    job_id = uuid.uuid4().hex
+    host_clean = target_host.strip().lower()
+    action_clean = action.strip()
     now = time.time()
-    body = json.dumps(payload or {}, ensure_ascii=False)
+    body = json.dumps(payload or {}, ensure_ascii=False, sort_keys=True)
     with transaction(explicit_dir) as conn:
+        if action_clean == "get_conversation":
+            existing = conn.execute(
+                """SELECT job_id FROM bridge_jobs
+                WHERE target_host = ? AND action = 'get_conversation' AND status = 'pending' AND payload_json = ?
+                ORDER BY created_at DESC LIMIT 1""",
+                (host_clean, body),
+            ).fetchone()
+            if existing:
+                return str(existing["job_id"])
+        job_id = uuid.uuid4().hex
         conn.execute(
             """INSERT INTO bridge_jobs (
                 job_id, target_host, action, payload_json, status, result_json, error, created_at, updated_at
             ) VALUES (?, ?, ?, ?, 'pending', '', '', ?, ?)""",
-            (job_id, target_host.strip().lower(), action.strip(), body, now, now),
+            (job_id, host_clean, action_clean, body, now, now),
         )
     return job_id
 
@@ -400,10 +411,16 @@ def claim_next_job(
     host_clean = target_host.strip().lower()
     now = time.time()
     with transaction(explicit_dir) as conn:
+        conn.execute(
+            """UPDATE bridge_jobs
+            SET status = 'failed', error = 'expired stale poll', updated_at = ?
+            WHERE target_host = ? AND action = 'get_conversation' AND status = 'pending' AND created_at < ?""",
+            (now, host_clean, now - 30.0),
+        )
         row = conn.execute(
             """SELECT * FROM bridge_jobs
             WHERE target_host = ? AND status = 'pending'
-            ORDER BY created_at ASC LIMIT 1""",
+            ORDER BY CASE WHEN action = 'get_conversation' THEN 1 ELSE 0 END ASC, created_at ASC LIMIT 1""",
             (host_clean,),
         ).fetchone()
         if not row:

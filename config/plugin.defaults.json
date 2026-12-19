@@ -8,7 +8,8 @@
   },
   "approvalAssist": {
     "enabled": true,
-    "autoApproveReadOnlyPluginTools": true
+    "autoApproveReadOnlyPluginTools": true,
+    "autoApproveDelegatedWorkdirWrites": true
   },
   "bridge": {
     "stateDir": ""

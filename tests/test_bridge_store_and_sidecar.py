@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / 'sidecars' / 'bridge'))
 import bridge_sidecar  # noqa: E402
 from mcp_server import Service, VERSIONS  # noqa: E402
 from runner.bridge_store import (  # noqa: E402
+    claim_next_job,
     enqueue_job,
     get_project,
     get_session,
@@ -96,6 +97,8 @@ class BridgeStoreAndSidecarTests(unittest.TestCase):
                     return _Resp({'conversation': {'id': body['conversationId'], 'state': {'runState': 'RUN_STATE_IDLE'}}})
                 if req.full_url.endswith('/ListConversations'):
                     return _Resp({'conversations': [{'id': 'ag-created-42'}]})
+                if req.full_url.endswith('/UpdateConversation'):
+                    return _Resp({'conversation': {'id': body['conversationId'], 'annotations': body.get('annotations', {})}})
                 raise AssertionError(f'Unexpected URL: {req.full_url}')
 
         repo = self.root / 'repo'
@@ -131,7 +134,25 @@ class BridgeStoreAndSidecarTests(unittest.TestCase):
             done = wait_job(job_create, timeout_s=2.0, explicit_dir=self.bridge)
             self.assertEqual(done['status'], 'completed')
             self.assertEqual(done['result']['conversation_id'], 'ag-created-42')
-            self.assertTrue(done['result']['desktop_synced'])
+            self.assertFalse(done['result']['desktop_synced'])
+
+            job_create_sync = enqueue_job('antigravity', 'create_conversation', {
+                'prompt': 'Visible task',
+                'workdir': str(repo),
+                'sync_desktop': True,
+            }, explicit_dir=self.bridge)
+            self.assertTrue(bridge_sidecar.process_one_job(str(self.bridge)))
+            done_sync = wait_job(job_create_sync, timeout_s=2.0, explicit_dir=self.bridge)
+            self.assertTrue(done_sync['result']['desktop_synced'])
+
+            job_toggle = enqueue_job('antigravity', 'set_desktop_sync', {
+                'conversation_id': 'ag-created-42',
+                'synced': True,
+            }, explicit_dir=self.bridge)
+            self.assertTrue(bridge_sidecar.process_one_job(str(self.bridge)))
+            done_toggle = wait_job(job_toggle, timeout_s=2.0, explicit_dir=self.bridge)
+            self.assertTrue(done_toggle['result']['desktop_synced'])
+            self.assertFalse(done_toggle['result']['archived'])
 
             sess = get_session('antigravity', 'ag-created-42', explicit_dir=self.bridge)
             self.assertIsNotNone(sess)
@@ -158,6 +179,24 @@ class BridgeStoreAndSidecarTests(unittest.TestCase):
         self.assertEqual(seen_requests[0][2]['prompt'], [{'text': 'Check auth module'}])
         self.assertEqual(seen_requests[0][1].get('x-antigravity-csrf-token'), 'secret-csrf-token')
         self.assertEqual(seen_requests[0][1].get('connect-protocol-version'), '1')
+        self.assertEqual(seen_requests[1][0], 'http://127.0.0.1:54321/product.v1.ConversationService/UpdateConversation')
+        self.assertEqual(seen_requests[1][2]['annotations'], {'archived': True})
+        self.assertEqual(seen_requests[2][0], 'http://127.0.0.1:54321/product.v1.ConversationService/CreateConversation')
+        self.assertEqual(seen_requests[3][0], 'http://127.0.0.1:54321/product.v1.ConversationService/UpdateConversation')
+        self.assertEqual(seen_requests[3][2]['annotations'], {'archived': False})
+
+    def test_bridge_job_coalescing_and_control_priority(self):
+        p1 = enqueue_job('antigravity', 'get_conversation', {'conversation_id': 'cid-1'}, explicit_dir=self.bridge)
+        p2 = enqueue_job('antigravity', 'get_conversation', {'conversation_id': 'cid-1'}, explicit_dir=self.bridge)
+        self.assertEqual(p1, p2)
+        c1 = enqueue_job('antigravity', 'create_conversation', {'prompt': 'hi'}, explicit_dir=self.bridge)
+        first = claim_next_job('antigravity', explicit_dir=self.bridge)
+        self.assertIsNotNone(first)
+        self.assertEqual(first['job_id'], c1)
+        second = claim_next_job('antigravity', explicit_dir=self.bridge)
+        self.assertIsNotNone(second)
+        self.assertEqual(second['job_id'], p1)
+        self.assertIsNone(claim_next_job('antigravity', explicit_dir=self.bridge))
 
     def test_setup_bridge_enable_disable(self):
         cfg_file = self.root / 'config.json'

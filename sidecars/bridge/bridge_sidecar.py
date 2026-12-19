@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -148,6 +149,18 @@ def _handle_create_conversation(payload: dict, bridge_dir: str | None) -> dict:
     if not conv_id:
         raise RuntimeError("CreateConversation did not return a conversation id")
 
+    sync_desktop = bool(payload.get("sync_desktop", False))
+    desktop_synced = True
+    if not sync_desktop and addr and token:
+        try:
+            call_conversation_service(
+                "UpdateConversation",
+                {"conversationId": conv_id, "annotations": {"archived": True}},
+            )
+            desktop_synced = False
+        except Exception:
+            desktop_synced = True
+
     if workdir:
         upsert_project(
             workdir,
@@ -172,7 +185,7 @@ def _handle_create_conversation(payload: dict, bridge_dir: str | None) -> dict:
         "conversation_id": conv_id,
         "project_id": project_id,
         "conversation": conv,
-        "desktop_synced": True,
+        "desktop_synced": desktop_synced,
     }
 
 
@@ -182,11 +195,22 @@ def _handle_send_message(payload: dict, bridge_dir: str | None) -> dict:
     if not conv_id or not prompt_text:
         raise ValueError("conversation_id and prompt are required")
     model = str(payload.get("model") or "").strip()
+    sync_req = payload.get("sync_desktop")
+    effective_sync = True if sync_req is None else bool(sync_req)
     cmd = ["send-message", "--as-user"]
     if model:
         cmd.append(f"--model={model}")
     cmd.extend([conv_id, prompt_text])
     output = run_agentapi(cmd)
+    addr, token = _ls_config()
+    if effective_sync and addr and token:
+        try:
+            call_conversation_service(
+                "UpdateConversation",
+                {"conversationId": conv_id, "annotations": {"archived": False}},
+            )
+        except Exception:
+            pass
     upsert_session(
         "antigravity",
         conv_id,
@@ -203,7 +227,25 @@ def _handle_send_message(payload: dict, bridge_dir: str | None) -> dict:
         "conversation_id": conv_id,
         "sent": True,
         "output": output,
-        "desktop_synced": True,
+        "desktop_synced": effective_sync,
+    }
+
+
+def _handle_set_desktop_sync(payload: dict, _bridge_dir: str | None) -> dict:
+    conv_id = str(payload.get("conversation_id") or "").strip()
+    if not conv_id:
+        raise ValueError("conversation_id is required")
+    synced = bool(payload.get("synced", True))
+    archived = not synced
+    resp = call_conversation_service(
+        "UpdateConversation",
+        {"conversationId": conv_id, "annotations": {"archived": archived}},
+    )
+    return {
+        "conversation_id": conv_id,
+        "desktop_synced": synced,
+        "archived": archived,
+        "conversation": resp,
     }
 
 
@@ -231,10 +273,7 @@ def _handle_list_conversations(payload: dict) -> dict:
     return call_conversation_service("ListConversations", req_body)
 
 
-def process_one_job(bridge_dir: str | None = None) -> bool:
-    job = claim_next_job("antigravity", explicit_dir=bridge_dir)
-    if job is None:
-        return False
+def _execute_claimed_job(job: dict, bridge_dir: str | None = None) -> None:
     action = job["action"]
     payload = job.get("payload") or {}
     try:
@@ -244,6 +283,8 @@ def process_one_job(bridge_dir: str | None = None) -> bool:
             result = _handle_create_conversation(payload, bridge_dir)
         elif action == "send_message":
             result = _handle_send_message(payload, bridge_dir)
+        elif action == "set_desktop_sync":
+            result = _handle_set_desktop_sync(payload, bridge_dir)
         elif action == "get_conversation":
             result = _handle_get_conversation(payload)
         elif action == "list_conversations":
@@ -253,6 +294,13 @@ def process_one_job(bridge_dir: str | None = None) -> bool:
         complete_job(job["job_id"], result=result, explicit_dir=bridge_dir)
     except Exception as exc:
         complete_job(job["job_id"], error=f"{type(exc).__name__}: {exc}", explicit_dir=bridge_dir)
+
+
+def process_one_job(bridge_dir: str | None = None) -> bool:
+    job = claim_next_job("antigravity", explicit_dir=bridge_dir)
+    if job is None:
+        return False
+    _execute_claimed_job(job, bridge_dir)
     return True
 
 
@@ -283,25 +331,48 @@ def main(argv: list[str] | None = None) -> int:
         signal.signal(signal.SIGTERM, _stop)
 
     last_hb = 0.0
-    while not stop:
-        now = time.monotonic()
-        if now - last_hb >= 3.0:
-            try:
-                write_heartbeat(
-                    "antigravity-desktop-sidecar",
-                    capabilities_snapshot(),
-                    explicit_dir=args.bridge_dir,
-                )
-            except Exception:
-                pass
-            last_hb = now
-        did_work = process_one_job(args.bridge_dir)
-        if args.once:
-            if not did_work:
+    if args.once:
+        while not stop:
+            now = time.monotonic()
+            if now - last_hb >= 3.0:
+                try:
+                    write_heartbeat(
+                        "antigravity-desktop-sidecar",
+                        capabilities_snapshot(),
+                        explicit_dir=args.bridge_dir,
+                    )
+                except Exception:
+                    pass
+                last_hb = now
+            if not process_one_job(args.bridge_dir):
                 break
-            continue
-        if not did_work:
-            time.sleep(max(0.05, args.poll_interval))
+        return 0
+
+    max_workers = 6
+    in_flight = set()
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        while not stop:
+            now = time.monotonic()
+            if now - last_hb >= 3.0:
+                try:
+                    write_heartbeat(
+                        "antigravity-desktop-sidecar",
+                        capabilities_snapshot(),
+                        explicit_dir=args.bridge_dir,
+                    )
+                except Exception:
+                    pass
+                last_hb = now
+            in_flight = {f for f in in_flight if not f.done()}
+            did_work = False
+            while not stop and len(in_flight) < max_workers:
+                job = claim_next_job("antigravity", explicit_dir=args.bridge_dir)
+                if job is None:
+                    break
+                in_flight.add(executor.submit(_execute_claimed_job, job, args.bridge_dir))
+                did_work = True
+            if not did_work:
+                time.sleep(max(0.05, args.poll_interval))
     return 0
 
 

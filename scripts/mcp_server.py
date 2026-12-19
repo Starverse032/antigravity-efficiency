@@ -63,6 +63,7 @@ RUN_FIELDS = {
     'task_id': STRING, 'conversation_id': OPTIONAL_STRING, 'timeout': integer(1, 3600), 'add_dirs': STRINGS,
     'checks': {'type': 'array', 'items': STRINGS}, 'required_files': STRINGS,
     'backend': choice(('app_server', 'cli', 'sdk')),
+    'sync_desktop': BOOL,
 }
 RUN_PATH = {'run_dir': STRING}
 
@@ -140,6 +141,8 @@ TOOLS = {tool['name']: tool for tool in (
     definition('codex_panel', 'Open the Codex subagent monitor panel.', PANEL_LAUNCH_FIELDS, readonly=True, meta=PANEL_META),
     definition('codex_panel_data', 'Read snapshot and session detail for the monitor UI.', PANEL_DATA_FIELDS, ('action',), readonly=True, meta=PANEL_DATA_META),
     definition('codex_panel_send', 'Send a follow-up message from the monitor UI without breaking writer locks.', PANEL_SEND_FIELDS, ('prompt', 'run_dir', 'thread_id'), readonly=False, meta=PANEL_DATA_META),
+    definition('codex_sync_desktop', 'Show or hide a Codex subagent thread in the Codex Desktop sidebar.',
+               {'thread_id': STRING, 'synced': BOOL, 'run_dir': OPTIONAL_STRING}, ('thread_id',), readonly=False, meta=APP_VISIBLE_META),
 )}
 
 
@@ -295,6 +298,23 @@ class Service:
             return {'snapshot': snap, 'detail': None}
         if name == 'codex_panel_send':
             return self.panel_send(fields, defaults, shared)
+        if name == 'codex_sync_desktop':
+            tid = str(uuid.UUID(fields['thread_id'].strip()))
+            synced = bool(fields.get('synced', True))
+            rdir_raw = (fields.get('run_dir') or '').strip()
+            run_path = shared_run(rdir_raw, shared) if rdir_raw else None
+            workdir_val = str(Path.home())
+            if run_path is not None:
+                req = safe_read_json(run_path / 'request.json', {}) or {}
+                if req.get('workdir'):
+                    workdir_val = str(req['workdir'])
+                try:
+                    (run_path / 'sync_desktop.override').write_text('1' if synced else '0', encoding='utf-8')
+                except OSError:
+                    pass
+            from runner.backends import resolve_runtime, set_app_server_thread_desktop_sync
+            exe = resolve_runtime(defaults.get('codexPath', ''), cli.ROOT / 'config/runtime.local.json')
+            return set_app_server_thread_desktop_sync(exe, workdir_val, tid, synced)
         if name in {'codex_run', 'codex_start'}:
             return self.submit(name, fields, defaults, shared, bridge_dir=bridge_dir)
         run = shared_run(fields['run_dir'], shared)
@@ -424,6 +444,7 @@ class Service:
         args.backend = fields.get('backend', defaults['defaultBackend'])
         args.sandbox = fields.get('sandbox', defaults['defaultSandbox'])
         args.timeout = fields.get('timeout', defaults['defaultTimeoutSeconds'])
+        args.sync_desktop = fields.get('sync_desktop')
         for key in ('workdir', 'effort', 'model', 'resume', 'lane', 'task_id'):
             setattr(args, key, fields.get(key))
         args.add_dir = fields.get('add_dirs', [])

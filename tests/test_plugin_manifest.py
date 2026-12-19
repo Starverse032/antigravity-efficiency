@@ -17,7 +17,7 @@ class PluginManifestTests(unittest.TestCase):
     def test_release_layout_and_real_mcp_handshake(self):
         result = inspect(ROOT)
         self.assertTrue(all(row['status'] == 'PASS' for row in result), result)
-        self.assertTrue(any('13 tools' in row['name'] for row in result))
+        self.assertTrue(any('14 tools' in row['name'] for row in result))
         self.assertFalse((ROOT/'rules/AGENTS.md').exists())
         self.assertFalse((ROOT/'skills').exists())
         self.assertFalse((ROOT/'references/agent-collaboration-guide.md').exists())
