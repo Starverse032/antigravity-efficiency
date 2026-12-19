@@ -17,4 +17,28 @@
 
 默认 `Stop` 不要求续跑。显式启用后，它只在 `NO_TOOL_CALL`、无重入、存在未完成工作、无阻塞且未达限时才请求继续。官方示例还展示了 `model_stop`，发出该值的客户端会正常结束。部署时需核对目标客户端事件。用户取消与错误一律正常结束。
 
+## Approval Guardian（自动审批 + 大白话对话确认）
+
+插件在 `PreToolUse` Hook 中内置了纯标准库三层审批网关 `runner/guardian.py`：
+
+- **Layer 0 静态硬红线**：递归删除系统/用户主目录、磁盘格式化、远端脚本管道执行、读取 SSH 私钥/凭据以及 `guardian.extraHardDenyPatterns`，直接拦截（`deny` 或 `force_ask`），不受提示词或模型评审覆盖。
+- **Layer 1 确定性快路径**：只读工具、工作区/artifact/可信目录内的非敏感写入、沙箱内安全只读/构建/测试命令、会话缓存命中，以及对 `pending` 请求的明确肯定回复，零模型开销直接放行。修改 `hooks.json`、`guardian.py`、`plugin_hooks.py`、`policy.py`、`plugin-config.json` 属于自保护操作，不会走快路径。
+- **Layer 2 轻量 HTTP 模型评审**：灰区操作通过 `gemini` 或 `openai` 兼容 HTTP API 评审（发送前自动脱敏），只读取 `transcript.jsonl` 中的 `USER_EXPLICIT` / `USER_INPUT` 消息以防提示词注入。需要审批时返回 `decision: "deny"` + 三段式中文大白话说明，避免弹出命令行审批框；模型 API 不可用或超时默认 fail-closed（`onError: "ask_in_chat"`）。
+
+### 宿主机模式建议（Windows 实测）
+
+- **`Auto` 模式**：`PreToolUse` 返回 `deny` + 中文 `reason` 可无弹窗拦截；但对 `.gemini/` 等宿主保护路径，`Auto` 仍会弹窗（即使返回 `auto_approve` + `permissionOverrides`）。
+- **`Turbo` 模式 + Guardian**：可彻底消除常规命令行和 `.gemini/` 弹窗，同时由 Guardian `PreToolUse`（`deny` / `force_ask`）保留硬红线和大白话对话确认；建议在 Antigravity 全局 `Deny` 中同步配置极少数最致命命令作为双重兜底。
+
+### 常用配置命令
+
+```bash
+python scripts/setup_guardian.py --status
+python scripts/setup_guardian.py --provider gemini --model gemini-2.5-flash-lite --api-key YOUR_KEY
+python scripts/setup_guardian.py --provider openai --base-url https://api.openai.com/v1 --model gpt-4o-mini --api-key YOUR_KEY
+python scripts/setup_guardian.py --test
+python scripts/setup_guardian.py --audit 20
+python scripts/setup_guardian.py --clear-cache
+```
+
 更多信息见 [Antigravity Hooks](https://antigravity.google/docs/hooks?tab=ide)。

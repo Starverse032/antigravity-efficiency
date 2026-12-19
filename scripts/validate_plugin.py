@@ -126,7 +126,7 @@ def hooks(root, name='antigravity-efficiency'):
         for handler in handlers:
             demand(isinstance(handler, dict) and handler.get('type') == 'command'
                    and nonblank(handler.get('command'))
-                   and type(handler.get('timeout')) is int and 1 <= handler['timeout'] <= 5,
+                   and type(handler.get('timeout')) is int and 1 <= handler['timeout'] <= 30,
                    f'invalid {event} command handler')
             args = shlex.split(handler['command'])
             demand(len(args) == 3 and args[0] == 'python' and args[1].startswith('./') and args[2] == event,

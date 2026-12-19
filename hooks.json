@@ -7,7 +7,7 @@
           {
             "type": "command",
             "command": "python ./scripts/plugin_hooks.py PreToolUse",
-            "timeout": 5
+            "timeout": 20
           }
         ]
       },
@@ -17,7 +17,17 @@
           {
             "type": "command",
             "command": "python ./scripts/plugin_hooks.py PreToolUse",
-            "timeout": 5
+            "timeout": 20
+          }
+        ]
+      },
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python ./scripts/plugin_hooks.py PreToolUse",
+            "timeout": 20
           }
         ]
       }

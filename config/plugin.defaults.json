@@ -11,6 +11,27 @@
     "autoApproveReadOnlyPluginTools": true,
     "autoApproveDelegatedWorkdirWrites": true
   },
+  "guardian": {
+    "enabled": false,
+    "mode": "hybrid",
+    "provider": "gemini",
+    "apiBaseUrl": "",
+    "model": "",
+    "apiKey": "",
+    "apiKeyEnv": "",
+    "timeoutSeconds": 8,
+    "onError": "ask_in_chat",
+    "redlineAction": "deny",
+    "approveDecision": "allow",
+    "emitPermissionOverrides": true,
+    "trustedWriteRoots": [],
+    "extraSafeCommandPrefixes": [],
+    "extraHardDenyPatterns": [],
+    "maxRecentUserTurns": 6,
+    "sessionCacheTtlSeconds": 1800,
+    "maxDenialsPerTurn": 3,
+    "auditLog": true
+  },
   "bridge": {
     "stateDir": ""
   },

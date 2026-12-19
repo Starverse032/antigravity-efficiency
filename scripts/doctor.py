@@ -4,11 +4,13 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
+import sqlite3
 import sys
 
 sys.dont_write_bytecode = True
 from runner.backends import probe_codex, resolve_runtime
 from runner.bridge_store import bridge_dir, read_heartbeat
+from runner.guardian import api_key_status
 from runner.monitor import codex_home_dir, render_monitor_html
 from runner.plugin_config import load_config, redact
 from validate_plugin import inspect, print_checks
@@ -28,6 +30,18 @@ def _sidecar_config_enabled() -> bool | None:
         return None
 
 
+def _hooks_covers_run_command() -> bool:
+    hooks_path = ROOT / 'hooks.json'
+    if not hooks_path.is_file():
+        return False
+    try:
+        data = json.loads(hooks_path.read_text(encoding='utf-8-sig'))
+        entries = ((data.get('antigravity-efficiency') or {}).get('PreToolUse')) or []
+        return any('run_command' in str(item.get('matcher') or '') for item in entries if isinstance(item, dict))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def diagnose(frontmatter_only=False):
     if frontmatter_only:
         return {'ok': True, 'checks': [{'name': 'pure-tool mode', 'status': 'PASS', 'detail': 'no bundled skills'}]}
@@ -40,8 +54,23 @@ def diagnose(frontmatter_only=False):
     try:
         cfg, path = load_config(ROOT)
         add('plugin_config', 'PASS', str(path))
+        gcfg = cfg.get('guardian') or {}
+        if gcfg.get('enabled'):
+            gstat = api_key_status(gcfg)
+            rc_note = 'run_command hooked' if _hooks_covers_run_command() else 'run_command NOT in hooks.json'
+            key_note = f'key={gstat["keySource"]}' if gstat['ready'] else 'key=missing (fallback to plain-language confirmation)'
+            add(
+                'guardian',
+                'PASS' if (gstat['ready'] and _hooks_covers_run_command()) else 'INFO',
+                f'mode={gcfg.get("mode")} · {gstat["provider"]}/{gstat["model"]} · {key_note} · {rc_note}',
+            )
+        else:
+            add('guardian', 'INFO', 'disabled · run python scripts/setup_guardian.py --enable')
         bdir = bridge_dir((cfg.get('bridge') or {}).get('stateDir') or None)
-        hb = read_heartbeat('antigravity-desktop-sidecar', explicit_dir=bdir)
+        try:
+            hb = read_heartbeat('antigravity-desktop-sidecar', explicit_dir=bdir)
+        except (OSError, sqlite3.Error):
+            hb = None
         enabled = _sidecar_config_enabled()
         if hb and hb.get('alive'):
             add('bridge sidecar', 'PASS', f'alive (pid={hb["pid"]}, dir={bdir})')

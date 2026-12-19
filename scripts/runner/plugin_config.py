@@ -65,6 +65,26 @@ def load_config(root=ROOT):
         raise ValueError('maxParallelLanes must be between 1 and 10')
     if value['logging']['level'] not in {'debug', 'info', 'warning', 'error'}:
         raise ValueError('invalid logging level')
+    guardian = value.get('guardian')
+    if isinstance(guardian, dict):
+        if guardian['mode'] not in {'hybrid', 'deterministic', 'llm_only'}:
+            raise ValueError('invalid guardian mode')
+        if guardian['provider'] not in {'gemini', 'openai'}:
+            raise ValueError('invalid guardian provider')
+        if not 1 <= guardian['timeoutSeconds'] <= 25:
+            raise ValueError('guardian timeoutSeconds must be between 1 and 25')
+        if guardian['onError'] not in {'ask_in_chat', 'force_ask', 'allow'}:
+            raise ValueError('invalid guardian onError')
+        if guardian['redlineAction'] not in {'deny', 'force_ask'}:
+            raise ValueError('invalid guardian redlineAction')
+        if guardian['approveDecision'] not in {'allow', 'auto_approve'}:
+            raise ValueError('invalid guardian approveDecision')
+        if not 1 <= guardian['maxRecentUserTurns'] <= 20:
+            raise ValueError('guardian maxRecentUserTurns must be between 1 and 20')
+        if not 0 <= guardian['sessionCacheTtlSeconds'] <= 86400:
+            raise ValueError('guardian sessionCacheTtlSeconds must be between 0 and 86400')
+        if not 1 <= guardian['maxDenialsPerTurn'] <= 20:
+            raise ValueError('guardian maxDenialsPerTurn must be between 1 and 20')
     return value, path
 
 

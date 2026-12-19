@@ -6,6 +6,7 @@
 - **跨 Harness 共享状态与项目串联**：新增共享纯标准库 SQLite 桥接层 `runner/bridge_store.py`（`~/.agent-bridge/bridge-v1.sqlite3`），按规范化工作区路径串联 Antigravity 与 Codex 会话与项目。
 - **双向读取 Codex 会话**：新增只读 MCP 工具 `codex_read_session`，并增强 `codex_list_threads`（支持合并 Codex Desktop 同工作区线程）。
 - **官方 Antigravity Desktop Sidecar 桥接**：新增 `sidecars/bridge/` 与 `scripts/setup_bridge.py`，通过官方 `ConversationService` 与 `agentapi` 供 Codex 原生拉起并同步 Antigravity Desktop 会话（无反代、无凭证抽取）。
+- **可选 Approval Guardian 自动审批网关**：新增纯标准库三层审批模块 `scripts/runner/guardian.py` 与配置 CLI `scripts/setup_guardian.py`（默认关闭，配 Key 自动开启），在 `hooks.json` 中扩展 `run_command` 拦截（超时 `20s`）。支持 Gemini 与 OpenAI 兼容轻量 HTTP API（兼容 DeepSeek-V4.1-Flash-1214，自动关闭思考模式并在 HTTP 400 时回退），对未授权风险操作无弹窗返回大白话确认说明；补充 `tests/test_guardian.py` 单元测试与 `doctor.py` 诊断检查。
 
 ## 4.2.0-preview.4
 

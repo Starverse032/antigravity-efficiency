@@ -25,6 +25,9 @@
 3. **Codex → Antigravity Desktop 原生官方 Sidecar 桥接**
    - 内置符合官方文档的 Plugin Sidecar（`sidecars/bridge/sidecar.json`），由 Antigravity Desktop App 自身托管启动，直接调用官方 `product.v1.ConversationService` 与 `agentapi`。
    - **无反代、无凭证抽取、无外网监听**：新建会话直接进入 Antigravity Desktop 对应项目列表，并与 `~/.agent-bridge/bridge-v1.sqlite3` 共享工作区映射。
+4. **可选 Approval Guardian（三层自动审批 + 大白话对话确认）**
+   - 默认关闭（`guardian.enabled: false`），通过 `scripts/setup_guardian.py` 按需开启；在 `PreToolUse` Hook 中实现 **Layer 0 硬红线** + **Layer 1 确定性快路径与会话缓存** + **Layer 2 轻量 HTTP 模型评审**（支持 DeepSeek / OpenAI 兼容 / Gemini，纯标准库实现，发送前自动脱敏）。
+   - 未获授权的风险操作不弹命令行审批框，而是返回三段式中文大白话说明（准备做什么 / 影响与是否可逆 / 同意后如何执行），等你回复同意后下一轮自动放行。
 
 ---
 
@@ -73,6 +76,23 @@ python scripts/setup_bridge.py --disable
 ```
 
 配合 [Codex Enhanced v3](https://github.com/Starverse032/codex-enhanced) 使用即可实现 Codex 与 Antigravity 的完整双向子 Agent 调用、工作区项目串联、会话互读与双端桌面实时同步。
+
+### 3. 可选：启用 Approval Guardian 自动审批
+
+配置轻量模型 API Key 会自动写入 `enabled: true` 并完成连通性自检（在桌面端配合 `Turbo` 模式可彻底消除常规命令行与 `.gemini/` 弹窗）：
+
+```bash
+# DeepSeek-V4.1-Flash-1214（官方 API）
+python scripts/setup_guardian.py --config-path "<PLUGIN_DATA>/config.json" --provider openai --base-url "https://api.deepseek.com" --model deepseek-flash --api-key "YOUR_KEY" --test
+
+# Gemini
+python scripts/setup_guardian.py --config-path "<PLUGIN_DATA>/config.json" --provider gemini --model gemini-2.5-flash-lite --api-key "YOUR_KEY" --test
+
+# 查看状态 / 审计记录 / 清空缓存
+python scripts/setup_guardian.py --config-path "<PLUGIN_DATA>/config.json" --status
+python scripts/setup_guardian.py --config-path "<PLUGIN_DATA>/config.json" --audit 20
+python scripts/setup_guardian.py --config-path "<PLUGIN_DATA>/config.json" --clear-cache
+```
 
 ---
 
