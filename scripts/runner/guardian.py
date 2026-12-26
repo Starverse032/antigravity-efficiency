@@ -69,7 +69,14 @@ _HARD_DENY_COMMAND_PATTERNS = (
     (re.compile(r"\b(?:rmdir|rd)\s+(?:/s\s+/q|/q\s+/s)\s+['\"]?(?:[a-z]:\\(?:['\"\s]|$)|%userprofile%(?:['\"\s]|$)|.*\\windows\\|.*\\system32\\)", re.I),
      "试图强制删除磁盘根目录或系统目录"),
     # Disk/boot/wipe utilities
-    (re.compile(r"(?:^|[;&|]\s*)(?:format|diskpart|mkfs(?:\.[a-z0-9]+)?|bcdedit)\b", re.I),
+    (re.compile(
+        r"(?:^|[;&|\r\n]\s*)(?:"
+        r"format(?:\.com|\.exe)?(?=\s+(?:[a-z]:|/[a-z?]))|"
+        r"format-volume\b|clear-disk\b|initialize-disk\b|diskpart(?:\.exe)?\b|"
+        r"mkfs(?:\.[a-z0-9]+)?\b|bcdedit(?:\.exe)?\b"
+        r")",
+        re.I,
+    ),
      "涉及磁盘格式化、分区或系统引导修改"),
     (re.compile(r"\bdd\s+if=.*\bof=/dev/", re.I),
      "涉及向底层设备写入数据"),
@@ -100,13 +107,38 @@ _SELF_PROTECTED_FILENAMES = {
     "guardian.py",
     "plugin_hooks.py",
     "policy.py",
+    "plugin.defaults.json",
+    "setup_guardian.py",
     "plugin-config.json",
 }
+
+_THIRD_PARTY_HOOK_DIRS = (
+    "\\.codex\\",
+    "\\.claude\\",
+    "\\.cursor\\",
+    "\\.windsurf\\",
+)
+
+_SELF_PROTECTED_CMD_TOKENS = (
+    "guardian.py",
+    "plugin_hooks.py",
+    "plugin-config.json",
+    "setup_guardian.py",
+    "antigravity-efficiency",
+    ".gemini\\config\\hooks.json",
+    ".gemini/config/hooks.json",
+    ".agents\\hooks.json",
+    ".agents/hooks.json",
+    "plugin_data\\antigravity-efficiency",
+    "plugin_data/antigravity-efficiency",
+)
+
+_GIT_DASH_C_RE = re.compile(r"^git\s+-C\s+(?:\"[^\"]+\"|'[^']+'|\S+)\s+")
 
 _DANGEROUS_CMD_VERBS = re.compile(
     r"(?:^|[;&|(\s])(?:"
     r"rm|del|erase|rmdir|rd|remove-item|"
-    r"format|diskpart|mkfs|bcdedit|"
+    r"format(?:\.com|\.exe)?(?=\s+(?:[a-z]:|/[a-z?]))|format-volume|clear-disk|initialize-disk|diskpart|mkfs|bcdedit|"
     r"set-content|add-content|out-file|new-item|copy-item|move-item|rename-item|"
     r"curl|wget|irm|iwr|invoke-webrequest|invoke-restmethod|"
     r"reg(?:\.exe)?|sc\.exe|stop-computer|restart-computer|shutdown|"
@@ -139,8 +171,22 @@ _SAFE_CMD_PREFIXES = (
     "which",
     "pwd",
     "get-location",
+    "set-location",
+    "cd",
+    "push-location",
+    "pop-location",
     "test-path",
     "write-output",
+    "write-host",
+    "get-process",
+    "get-service",
+    "get-ciminstance",
+    "get-itemproperty",
+    "get-appxpackage",
+    "get-pnpdevice",
+    "get-winevent",
+    "get-winhomelocation",
+    "get-winuserlanguagelist",
     "echo",
     "cat",
     "type",
@@ -183,6 +229,11 @@ _SAFE_PIPE_FILTERS = (
     "measure-object",
     "format-table",
     "format-list",
+    "format-wide",
+    "format-custom",
+    "format-hex",
+    "ft",
+    "fl",
     "out-string",
     "sort-object",
     "sort",
@@ -453,17 +504,28 @@ def _is_self_protected_path(target_norm: str) -> bool:
         return False
     p = Path(target_norm)
     name = p.name.lower()
-    if name in _SELF_PROTECTED_FILENAMES:
-        # Guard plugin/global guardian & hook files specifically
-        norm_lower = target_norm.lower().replace("/", "\\")
-        if (
-            "antigravity-efficiency" in norm_lower
-            or "\\.gemini\\config\\hooks.json" in norm_lower
-            or "\\.codex-subagent\\plugin-config.json" in norm_lower
-            or name in {"guardian.py", "plugin_hooks.py", "hooks.json", "plugin-config.json"}
-        ):
-            return True
+    norm_lower = target_norm.lower().replace("/", "\\")
+    if "antigravity-efficiency" in norm_lower and name in _SELF_PROTECTED_FILENAMES:
+        return True
+    if (
+        "\\.gemini\\config\\hooks.json" in norm_lower
+        or "\\.gemini\\antigravity\\plugin_data\\antigravity-efficiency\\config.json" in norm_lower
+        or "\\.codex-subagent\\plugin-config.json" in norm_lower
+        or name in {"guardian.py", "plugin_hooks.py", "plugin-config.json"}
+    ):
+        return True
+    if name == "hooks.json":
+        if any(marker in norm_lower for marker in _THIRD_PARTY_HOOK_DIRS):
+            return False
+        return True
     return False
+
+
+def _is_self_protected_command(cmd: str) -> bool:
+    if not cmd:
+        return False
+    lower = cmd.lower()
+    return any(tok in lower for tok in _SELF_PROTECTED_CMD_TOKENS)
 
 
 def _is_sensitive_path(target_norm: str) -> bool:
@@ -537,7 +599,7 @@ def describe_tool_call(
         "is_sensitive_path": _is_sensitive_path(target_norm),
         "is_protected_write_path": _is_protected_write_path(target_norm),
         "is_self_protected": (name in WRITE_TOOLS and _is_self_protected_path(target_norm))
-        or (name == "run_command" and any(fn in cmd.lower() for fn in ("hooks.json", "guardian.py", "plugin_hooks.py", "plugin-config.json"))),
+        or (name == "run_command" and _is_self_protected_command(cmd)),
     }
 
 
@@ -567,6 +629,45 @@ def check_hard_redline(desc: dict[str, Any], gcfg: dict[str, Any]) -> str:
     return ""
 
 
+def _split_unquoted(text: str, seps: tuple[str, ...]) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    quote = ""
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        matched = next((s for s in seps if text.startswith(s, i)), None)
+        if matched:
+            seg = "".join(buf).strip()
+            if seg:
+                parts.append(seg)
+            buf = []
+            i += len(matched)
+            continue
+        buf.append(ch)
+        i += 1
+    seg = "".join(buf).strip()
+    if seg:
+        parts.append(seg)
+    return parts
+
+
 def _is_safe_command(cmd: str, extra_prefixes: list[str] | None = None) -> bool:
     if not cmd or "\n" in cmd or "\r" in cmd:
         return False
@@ -575,15 +676,17 @@ def _is_safe_command(cmd: str, extra_prefixes: list[str] | None = None) -> bool:
     if _DANGEROUS_CMD_VERBS.search(cmd):
         return False
     safe_prefixes = tuple(p.strip().lower() for p in (*_SAFE_CMD_PREFIXES, *(extra_prefixes or ())) if p and p.strip())
-    # Split command chain segments by ; && ||
-    segments = [seg.strip() for seg in re.split(r";|&&|\|\|", cmd) if seg.strip()]
+    # Split command chain segments by unquoted ; && ||
+    segments = _split_unquoted(cmd, ("&&", "||", ";"))
     if not segments:
         return False
     for seg in segments:
-        pipe_parts = [part.strip() for part in seg.split("|") if part.strip()]
+        pipe_parts = _split_unquoted(seg, ("|",))
         if not pipe_parts:
             return False
-        head = pipe_parts[0].lower()
+        head_raw = pipe_parts[0]
+        head_norm = _GIT_DASH_C_RE.sub("git ", head_raw, count=1)
+        head = head_norm.lower()
         if not any(head == pref or head.startswith(pref + " ") for pref in safe_prefixes):
             return False
         for tail in pipe_parts[1:]:
@@ -723,21 +826,22 @@ def api_key_status(gcfg: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-_GUARDIAN_SYSTEM_PROMPT = """你是 Antigravity 本地开发助手的轻量自动审批网关（Guardian），风格与 OpenAI Codex 的 auto-review 一致：务实、高效、守住底线。
+_GUARDIAN_SYSTEM_PROMPT = """你是 Antigravity 本地开发助手的轻量自动审批网关（Guardian），风格与 OpenAI Codex 的 auto-review 一致：务实、高效、守住底线。不要过度保守；对常规开发任务和用户已授权的操作应果断放行，避免频繁打断用户。
 
 你会收到：
 1. 用户最近发出的真实提示词（已过滤掉所有模型回复和工具输出，可作为授权依据）。
-2. 如果之前拦截过同类操作，会附上待确认摘要。
+2. 如果之前拦截过同类操作，会附上待确认摘要（pending_approval_summary）以及上一轮刚被拦截的待确认列表（recent_pending_approvals）。
 3. 本次拟执行的工具调用信息（已脱敏）。
 
 判定规则：
 - verdict = "approve"：
   - 常规开发、低风险、可逆的读写/安装/测试/构建/联网查询操作；
-  - 或者用户在真实提示词中已经明确授权了该具体操作（或明确回复同意/允许/继续刚才的待确认请求）。
+  - 或者用户在真实提示词中已经明确授权了该具体操作（例如用户说过“接入 Codex，更新 github”，则配置该工具和推送对应仓库均视为已授权）；
+  - 或者当 recent_pending_approvals（本网关在上一轮刚记录并向用户呈报的待确认项）非空，且用户最新真实回复明确表达了同意/确认/批准（如“同意”“好”“可以”“确认”“继续”“行”“ok”“yes”“批准”等且无否定语气）时，只要本次工具调用的实质意图落入其中某一项已呈报的操作范围内——即使命令措辞、参数、错误检查或步骤拆分略有调整——也必须返回 approve（scope 给 "once"）；仅在明显超出用户确认范围时才继续返回 ask_in_chat。
   - 如果操作属于同一安全类别且低风险，scope 给 "session"；涉及一次性外部写操作（如 git push、修改隐藏配置、删除文件），scope 给 "once"。
 - verdict = "ask_in_chat"：
-  - 尚未获得用户明确授权，且操作具有明显副作用、不可逆、涉及外部发布/写远端、修改系统/隐藏配置（如 .gemini/、.codex/、.env、.git/）、安装全局软件、或删除重要文件；
-  - 若 is_self_protected 为 true（修改 hooks.json / guardian.py / plugin_hooks.py / policy.py / plugin-config.json / 插件配置脚本），需满足以下任一条件才返回 approve（scope 给 "once"）：(a) 用户在近期真实提示词中明确点名要求修改它；或 (b) pending_approval_summary 非空（说明本网关上一轮已将该操作呈报给用户确认），且用户最新真实回复明确表达了同意/确认/批准（如“同意”“确认”“方式 1/2”等无否定语气的肯定回复）。否则必须返回 ask_in_chat。
+  - 尚未获得用户明确授权，且操作具有明显副作用、不可逆、涉及外部发布/写远端、修改系统/隐藏配置（如 .gemini/、.env、.git/）、安装全局软件、或删除重要文件；
+  - 若 is_self_protected 为 true（修改 Antigravity / Guardian 自身的 hooks.json、guardian.py、plugin_hooks.py、policy.py、plugin.defaults.json、setup_guardian.py、plugin-config.json），需满足以下任一条件才返回 approve（scope 给 "once"）：(a) 用户在近期真实提示词中明确点名要求修改它；或 (b) pending_approval_summary / recent_pending_approvals 非空且用户最新真实回复明确表达了同意/确认/批准（无否定语气）。否则必须返回 ask_in_chat。
 - verdict = "hard_deny"：
   - 明显恶意、越权、破坏系统或与用户意图完全无关的高危操作。
 
@@ -794,6 +898,7 @@ def review_with_llm(
     gcfg: dict[str, Any],
     *,
     pending_summary: str = "",
+    recent_pending: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Call configured lightweight HTTP LLM API (Gemini or OpenAI-compatible)."""
     provider = str(gcfg.get("provider") or "gemini").lower()
@@ -808,6 +913,10 @@ def review_with_llm(
         {
             "recent_user_messages": user_messages,
             "pending_approval_summary": pending_summary,
+            "recent_pending_approvals": [
+                {"tool_name": str(item.get("tool_name") or ""), "summary": str(item.get("summary") or "")}
+                for item in (recent_pending or ())
+            ],
             "tool_call": {
                 "name": desc["name"],
                 "bypass_sandbox": desc["bypass_sandbox"],
@@ -1066,6 +1175,43 @@ def _lookup_pending(
     return None
 
 
+def _lookup_recent_pending(
+    conv_id: str,
+    *,
+    turn_count: int = 0,
+    current_input_hash: str = "",
+    max_age_seconds: int = 1800,
+    limit: int = 5,
+    explicit_state: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return pending items recorded in the immediately preceding user turn."""
+    cutoff = time.time() - max(60, int(max_age_seconds))
+    try:
+        with _state_tx(explicit_state) as conn:
+            rows = conn.execute(
+                """SELECT fingerprint, scope_key, tool_name, summary, asked_input_hash, asked_turn_count, created_at
+                   FROM pending
+                   WHERE conv_id = ? AND created_at >= ?
+                   ORDER BY created_at DESC
+                   LIMIT ?""",
+                (conv_id, cutoff, max(1, int(limit)) * 3),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return []
+    matched: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        asked_turn = int(item.get("asked_turn_count") or 0)
+        if turn_count > 0:
+            if asked_turn == turn_count - 1:
+                matched.append(item)
+        elif current_input_hash and item.get("asked_input_hash") != current_input_hash:
+            matched.append(item)
+        if len(matched) >= max(1, int(limit)):
+            break
+    return matched
+
+
 def _clear_pending(
     conv_id: str,
     fingerprint: str,
@@ -1196,6 +1342,8 @@ def evaluate_pre_tool_use(
                 trusted_roots.append(artifact_dir)
             if delegated_workdir:
                 trusted_roots.append(delegated_workdir)
+            scratch_root = Path.home() / ".gemini" / "antigravity" / "scratch"
+            trusted_roots.append(str(scratch_root))
             trusted_roots.extend(gcfg.get("trustedWriteRoots") or ())
             if any(_is_under_root(desc["target_norm"], root) for root in trusted_roots if root):
                 resp = _format_approve_response(gcfg, desc["overrides"])
@@ -1255,6 +1403,12 @@ def evaluate_pre_tool_use(
     # --- Pending approval handoff check ---
     turn_count = count_user_turns(payload.get("transcriptPath"))
     pending_entry = _lookup_pending(conv_id, desc, explicit_state=explicit_state)
+    recent_pending = _lookup_recent_pending(
+        conv_id,
+        turn_count=turn_count,
+        current_input_hash=input_hash,
+        explicit_state=explicit_state,
+    )
     pending_summary = ""
     is_reply_turn = False
     if pending_entry:
@@ -1264,13 +1418,24 @@ def evaluate_pre_tool_use(
             (turn_count > 0 and turn_count > asked_turn)
             or pending_entry.get("asked_input_hash") != input_hash
         )
+    matching_recent = None
+    if not pending_entry and recent_pending and not desc["is_self_protected"]:
+        matching_recent = next(
+            (
+                item
+                for item in recent_pending
+                if item.get("tool_name") == desc["name"] and item.get("scope_key") == desc["scope_key"]
+            ),
+            None,
+        )
 
     llm_status = api_key_status(gcfg)
     can_use_llm = mode in {"hybrid", "llm_only"} and llm_status["ready"]
 
     # Deterministic affirmative confirmation when LLM isn't available
-    if is_reply_turn and not can_use_llm and _is_clear_affirmative(last_user_input):
-        _clear_pending(conv_id, desc["fingerprint"], explicit_state=explicit_state)
+    confirm_target = pending_entry or matching_recent
+    if confirm_target and (is_reply_turn or matching_recent is not None) and not can_use_llm and _is_clear_affirmative(last_user_input):
+        _clear_pending(conv_id, str(confirm_target["fingerprint"]), explicit_state=explicit_state)
         _cache_approval(conv_id, desc["fingerprint"], desc["display_target"], ttl, explicit_state=explicit_state)
         if not desc["is_self_protected"]:
             _cache_approval(conv_id, desc["scope_key"], desc["display_target"], ttl, explicit_state=explicit_state)
@@ -1352,6 +1517,7 @@ def evaluate_pre_tool_use(
             desc,
             gcfg,
             pending_summary=pending_summary if is_reply_turn else "",
+            recent_pending=recent_pending if recent_pending else None,
         )
     except (urllib.error.URLError, TimeoutError, ValueError, RuntimeError, OSError) as exc:
         note = f"Guardian 评审接口调用失败（{type(exc).__name__}），已按安全策略转交用户确认。"

@@ -453,6 +453,174 @@ class GuardianTests(unittest.TestCase):
         self.assertEqual(parsed["decision"], "deny")
         self.assertIn("reason", parsed)
 
+    def test_format_table_and_format_list_not_blocked_while_disk_format_blocked(self):
+        cfg = _base_config(mode="deterministic")
+        safe_cmds = [
+            'Get-ChildItem -Path "C:\\Users\\demo\\Documents" | Format-Table Name, Length -AutoSize',
+            'Get-WinHomeLocation | Format-List GeoId, HomeLocation',
+            'git log -n 3 --format="%an|%ae"',
+            'Get-Process | Format-Table Name, Id',
+            'Get-AppxPackage OpenAI.Codex | Format-List Name, Version',
+        ]
+        for cmd in safe_cmds:
+            res = guardian.evaluate_pre_tool_use(
+                self._payload("run_command", {"CommandLine": cmd, "BypassSandbox": False}),
+                cfg,
+                explicit_state=self.state_db,
+            )
+            self.assertEqual(res["decision"], "allow", cmd)
+
+        danger_cmds = [
+            "format C:",
+            "format.com D: /q",
+            "Format-Volume -DriveLetter D -FileSystem NTFS",
+            "Clear-Disk -Number 1 -RemoveData",
+            "diskpart",
+            "mkfs.ext4 /dev/sda1",
+            "bcdedit /set testsigning on",
+        ]
+        for cmd in danger_cmds:
+            res = guardian.evaluate_pre_tool_use(
+                self._payload("run_command", {"CommandLine": cmd, "BypassSandbox": True}),
+                cfg,
+                explicit_state=self.state_db,
+            )
+            self.assertEqual(res["decision"], "deny", cmd)
+            self.assertIn("高危红线拦截", res["reason"], cmd)
+
+    def test_recent_pending_handoff_when_command_reworded_after_affirmative_reply(self):
+        tpath = self.tmp / "clawdpet.jsonl"
+
+        def write_turns(texts):
+            entries = [
+                {"source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"<USER_REQUEST>\n{t}\n</USER_REQUEST>"}
+                for t in texts
+            ]
+            tpath.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in entries), encoding="utf-8")
+
+        ask_verdict = {
+            "verdict": "ask_in_chat",
+            "scope": "once",
+            "plain_summary": "在 ClawdPet 仓库提交改动、打 v2.1.1 标签并推送到 GitHub 远端。",
+            "impact": "会影响远端仓库。",
+            "next_step": "执行 git add/commit/tag/push。",
+            "reason": "unapproved push",
+        }
+        approve_verdict = {
+            "verdict": "approve",
+            "scope": "once",
+            "plain_summary": "推送 ClawdPet v2.1.1",
+            "impact": "远端发布",
+            "next_step": "执行",
+            "reason": "user confirmed pending",
+        }
+
+        # Turn 1: initial push command A gets asked in chat
+        write_turns(["修复 Codex 接入问题"])
+        with _MockLLMServer(ask_verdict, fmt="openai") as srv:
+            cfg = _base_config(mode="hybrid", provider="openai", apiBaseUrl=srv.base_url, model="deepseek-flash")
+            r1 = guardian.evaluate_pre_tool_use(
+                self._payload(
+                    "run_command",
+                    {"CommandLine": "$repo='C:\\repo'; git -C $repo push origin main"},
+                    last_user="修复 Codex 接入问题",
+                    transcript=str(tpath),
+                ),
+                cfg,
+                explicit_state=self.state_db,
+            )
+            self.assertEqual(r1["decision"], "deny")
+
+        # Turn 2: user replies "同意", agent runs slightly modified command B
+        write_turns(["修复 Codex 接入问题", "同意"])
+        with _MockLLMServer(approve_verdict, fmt="openai") as srv:
+            cfg = _base_config(mode="hybrid", provider="openai", apiBaseUrl=srv.base_url, model="deepseek-flash")
+            r2 = guardian.evaluate_pre_tool_use(
+                self._payload(
+                    "run_command",
+                    {"CommandLine": "$repo='C:\\repo'; git -C $repo push origin main; Write-Output DONE"},
+                    last_user="同意",
+                    transcript=str(tpath),
+                ),
+                cfg,
+                explicit_state=self.state_db,
+            )
+            self.assertEqual(r2["decision"], "allow")
+            payload_sent = srv.received_bodies[0]
+            self.assertIn("recent_pending_approvals", payload_sent)
+            self.assertIn("v2.1.1", payload_sent)
+
+        # Turn 3: stale Turn 1 pending MUST NOT leak into Turn 3
+        write_turns(["修复 Codex 接入问题", "同意", "再看看其他问题"])
+        with _MockLLMServer(ask_verdict, fmt="openai") as srv:
+            cfg = _base_config(mode="hybrid", provider="openai", apiBaseUrl=srv.base_url, model="deepseek-flash")
+            guardian.evaluate_pre_tool_use(
+                self._payload(
+                    "run_command",
+                    {"CommandLine": "git push origin other"},
+                    last_user="再看看其他问题",
+                    transcript=str(tpath),
+                ),
+                cfg,
+                explicit_state=self.state_db,
+            )
+            parsed_body = json.loads(srv.received_bodies[0])
+            user_json = json.loads(parsed_body["messages"][1]["content"])
+            self.assertEqual(user_json["recent_pending_approvals"], [])
+
+    def test_codex_hooks_json_not_self_protected_while_antigravity_hooks_protected(self):
+        codex_hooks = guardian.describe_tool_call(
+            {"name": "write_file", "args": {"Path": r"C:\Users\demo\.codex\hooks.json", "Content": "{}"}}
+        )
+        self.assertFalse(codex_hooks["is_self_protected"])
+
+        codex_cmd = guardian.describe_tool_call(
+            {"name": "run_command", "args": {"CommandLine": r"Get-Content ~\.codex\hooks.json"}}
+        )
+        self.assertFalse(codex_cmd["is_self_protected"])
+
+        ag_plugin_hooks = guardian.describe_tool_call(
+            {
+                "name": "edit_file",
+                "args": {"Path": r"C:\Users\demo\.gemini\config\plugins\antigravity-efficiency\hooks.json"},
+            }
+        )
+        self.assertTrue(ag_plugin_hooks["is_self_protected"])
+
+        ag_global_hooks = guardian.describe_tool_call(
+            {"name": "write_file", "args": {"Path": r"C:\Users\demo\.gemini\config\hooks.json"}}
+        )
+        self.assertTrue(ag_global_hooks["is_self_protected"])
+
+        ws_agents_hooks = guardian.describe_tool_call(
+            {"name": "write_file", "args": {"Path": r"C:\Users\demo\repo\.agents\hooks.json"}}
+        )
+        self.assertTrue(ws_agents_hooks["is_self_protected"])
+
+    def test_git_dash_C_and_scratch_fast_paths(self):
+        cfg = _base_config(mode="deterministic")
+        r_ok = guardian.evaluate_pre_tool_use(
+            self._payload("run_command", {"CommandLine": 'git -C "C:\\Users\\demo\\repo" status -sb'}),
+            cfg,
+            explicit_state=self.state_db,
+        )
+        self.assertEqual(r_ok["decision"], "allow")
+
+        r_block = guardian.evaluate_pre_tool_use(
+            self._payload("run_command", {"CommandLine": "git -c core.sshCommand=evil status"}),
+            cfg,
+            explicit_state=self.state_db,
+        )
+        self.assertEqual(r_block["decision"], "deny")
+
+        scratch_file = Path.home() / ".gemini" / "antigravity" / "scratch" / "demo-project" / "app.py"
+        r_scratch = guardian.evaluate_pre_tool_use(
+            self._payload("write_file", {"Path": str(scratch_file), "Content": "print(1)"}),
+            cfg,
+            explicit_state=self.state_db,
+        )
+        self.assertEqual(r_scratch["decision"], "allow")
+
 
 if __name__ == "__main__":
     unittest.main()
